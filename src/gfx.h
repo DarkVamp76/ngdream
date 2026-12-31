@@ -15,6 +15,9 @@ void        gfx_rect(int x, int y, int w, int h, uint32_t rgb);
 void        gfx_end(void);                         /* show the frame */
 /* colours are 0xRRGGBB, alpha 0..255; every shape is blended over what is there (gfx_blend(1): added, for glow) */
 void        gfx_blend(int additive);
+int         gfx_pending(void);                     /* frames the card has not shown yet (0 = a new frame can start without waiting) */
+void        gfx_bench(double *call_us, double *tri_us);
+void        gfx_swaptest(double *swap_ms, double *done_ms, int interval);   /* empty frames: time from one swap to the next, and until the card reports no swap pending */   /* cost of an empty call and of a small triangle, microseconds */
 void        gfx_gamma(double g);                   /* gamma of the card (1.0 = linear); >1 brighter, <1 darker */
 void        gfx_rect_a(int x, int y, int w, int h, uint32_t rgb, int a);
 void        gfx_grad(int x, int y, int w, int h, uint32_t rgb_top, int a_top, uint32_t rgb_bot, int a_bot);                         /* vertical gradient */
@@ -29,6 +32,9 @@ static inline void gfx_begin(uint32_t c) { (void)c; }
 static inline void gfx_rect(int x, int y, int w, int h, uint32_t c) { (void)x; (void)y; (void)w; (void)h; (void)c; }
 static inline void gfx_end(void) {}
 static inline void gfx_blend(int a) { (void)a; }
+static inline int gfx_pending(void) { return 0; }
+static inline void gfx_bench(double *c, double *t) { *c = *t = 0; }
+static inline void gfx_swaptest(double *a, double *b, int i) { (void)i; *a = *b = 0; }
 static inline void gfx_gamma(double g) { (void)g; }
 static inline void gfx_rect_a(int x, int y, int w, int h, uint32_t c, int a) { (void)x; (void)y; (void)w; (void)h; (void)c; (void)a; }
 static inline void gfx_grad(int x, int y, int w, int h, uint32_t c, int a, uint32_t d, int b) { (void)x; (void)y; (void)w; (void)h; (void)c; (void)a; (void)d; (void)b; }

@@ -271,10 +271,11 @@ static uint32_t mixc(uint32_t a, uint32_t b, double t) {
     int r = (int)(((a >> 16) & 255) * (1 - t) + ((b >> 16) & 255) * t + 0.5), g = (int)(((a >> 8) & 255) * (1 - t) + ((b >> 8) & 255) * t + 0.5), bl = (int)((a & 255) * (1 - t) + (b & 255) * t + 0.5);
     return (uint32_t)(r << 16 | g << 8 | bl);
 }
-static void gcard(int x, int y, int w, int h, int r) {
-    for (int k = 3; k >= 1; k--) gfx_rrect(x - k, y + 4 - k + 2, w + 2 * k, h + 2 * k - 2, r + k, 0x000000, 14, 0x000000, 14);     /* soft shadow */
-    gfx_rrect(x, y, w, h, r, PAL_EDGE, 115, PAL_EDGE, 115);
-    gfx_rrect(x + 1, y + 1, w - 2, h - 2, r - 1, mixc(PAL_CARD, 0x1B2238, 0.5), 255, PAL_CARD, 255);
+static void gcard(int x, int y, int w, int h, int r) {          /* cheap on the card: one opaque fill, a thin shadow strip, a thin edge line (no big blended areas) */
+    gfx_grad(x + 8, y + h, w - 16, 7, 0x000000, 70, 0x000000, 0);                                       /* shadow below */
+    gfx_rrect(x, y, w, h, r, mixc(PAL_CARD, 0x1B2238, 0.5), 255, PAL_CARD, 255);
+    gfx_rect_a(x + r, y, w - 2 * r, 1, PAL_EDGE, 140); gfx_rect_a(x + r, y + h - 1, w - 2 * r, 1, PAL_EDGE, 140);
+    gfx_rect_a(x, y + r, 1, h - 2 * r, PAL_EDGE, 140); gfx_rect_a(x + w - 1, y + r, 1, h - 2 * r, PAL_EDGE, 140);
 }
 static double gpk[64];
 static double ggamma = 1.0;                  /* card gamma, kept in ITGAMMA.CFG (keys g / G while playing) */
@@ -289,8 +290,7 @@ static void draw_play_stage(int stage) {
     int top = 50, rowh = (462 - top - 10) / rows; if (rowh > 18) rowh = 18;
     int colw = 592 / cols, panw = 56, barw = colw - panw - 20, rad = rowh >= 14 ? 3 : 2;
     if (stage == 0) {
-        gfx_begin(PAL_BG0);
-        gfx_grad(0, 0, GFX_W, GFX_H, PAL_BG0, 255, PAL_BG1, 255);
+        gfx_grad(0, 0, GFX_W, GFX_H, PAL_BG0, 255, PAL_BG1, 255);        /* covers the whole screen: no clear needed */
         gcard(10, 8, 620, 464, 12);
         gfx_rrect(24, 20, 592, 6, 3, PAL_FAINT, 41, PAL_FAINT, 41);
         int pw = song->nord > 0 ? (int)(592.0 * (o + 1) / song->nord) : 0;
@@ -322,15 +322,32 @@ static void draw_play_stage(int stage) {
         }
     } else gfx_end();
 }
+/* a log line per second in ITLOG.TXT: what the tick loop and the drawing cost */
+static long lg_pend;
+static double lg_tick, lg_tickmax, lg_slice, lg_s0, lg_ch, lg_wait, lg_framewall, lg_framemax; static long lg_ticks, lg_s0n, lg_chn, lg_frames, lg_late; static double lg_latemax, lg_last;
+static void lg_write(double el, int tempo) {
+    double dt = now() - lg_last; if (dt <= 0) return;
+    FILE *f = fopen("ITLOG.TXT", "a");
+    if (f) {
+        fprintf(f, "%6.1fs tempo %3d  ticks/s %5.1f (want %5.1f)  tick %5.2f ms (max %5.1f)  frames/s %5.2f  frame %5.0f ms (max %5.0f)  stage0 %5.2f ms  channel %5.2f ms  drawing %3.0f%%  idle %3.0f%%  late %ld (max %.0f ms)  waiting for the card %ld\n",
+                el, tempo, lg_ticks / dt, tempo * 0.4, lg_ticks ? 1000.0 * lg_tick / lg_ticks : 0.0, lg_tickmax * 1000, lg_frames / dt, lg_frames ? 1000.0 * lg_framewall / lg_frames : 0.0, lg_framemax * 1000,
+                lg_s0n ? 1000.0 * lg_s0 / lg_s0n : 0.0, lg_chn ? 1000.0 * lg_ch / lg_chn : 0.0, 100.0 * lg_slice / dt, 100.0 * (lg_wait - lg_slice) / dt, lg_late, lg_latemax * 1000, lg_pend);
+        fclose(f);
+    }
+    lg_tick = lg_tickmax = lg_slice = lg_s0 = lg_ch = lg_wait = lg_framewall = lg_framemax = 0; lg_ticks = lg_s0n = lg_chn = lg_frames = lg_late = 0; lg_latemax = 0; lg_pend = 0; lg_last = now();
+}
 static int gst = -1;                                   /* stage of the frame being drawn, -1 = none */
 static double gframe0, gdraw_total; static long gframes, glate; static double glate_max;
 static void gfx_slice(double deadline) {                /* draws until the deadline (or the end of the frame) */
     double w = now();
-    if (gst < 0) { if (w - gframe0 < 0.04) return; gdt = (w - gframe0) / 0.04; if (gdt > 8) gdt = 8; gframe0 = w; gst = 0; }
+    if (gst < 0) { if (w - gframe0 < 0.012) return; if (gfx_pending() > 0) { lg_pend++; return; } gdt = (w - gframe0) / 0.04; if (gdt > 8) gdt = 8; gframe0 = w; gst = 0; }
     int nch = song->nch > 0 ? (song->nch > 64 ? 64 : song->nch) : 1;
     while (gst >= 0 && now() < deadline) {
+        double a = now();
         draw_play_stage(gst);
-        if (gst > nch) { gst = -1; gframes++; gdraw_total += now() - gframe0; break; }
+        double b = now(); lg_slice += b - a;
+        if (gst == 0) { lg_s0 += b - a; lg_s0n++; } else if (gst <= nch) { lg_ch += b - a; lg_chn++; }
+        if (gst > nch) { gst = -1; gframes++; gdraw_total += b - gframe0; lg_frames++; lg_framewall += b - gframe0; if (b - gframe0 > lg_framemax) lg_framemax = b - gframe0; break; }
         gst++;
     }
 }
@@ -414,12 +431,15 @@ static int play_song(const char *path, const char *name) {      /* 0 = ok, 1 = c
     pl = itp_new(song, RATE);
     gmode = 0; gst = -1; gframes = glate = 0; gdraw_total = glate_max = 0;
     if (gfx_mode != 2) {
-        if (!gfx_open(gfx_ovl)) { gmode = 1; gamma_load(); gfx_gamma(ggamma); }
+        if (!gfx_open(gfx_ovl)) { gmode = 1; gamma_load(); gfx_gamma(ggamma); { double cu, tu, s1, d1, s0, d0; gfx_bench(&cu, &tu); gfx_swaptest(&s1, &d1, 1); gfx_swaptest(&s0, &d0, 0); FILE *lf = fopen("ITLOG.TXT", "a"); if (lf) { fprintf(lf, "---- bench: empty call %.1f us, small rectangle (2 triangles) %.1f us; empty frame with swap interval 1: %.1f ms (done after %.1f ms), interval 0: %.1f ms (done after %.1f ms)\n", cu, tu * 2, s1, d1, s0, d0); fclose(lf); } } }
         else if (gfx_mode == 1) { message(gfx_error()); }
     }
+    { FILE *lf = fopen("ITLOG.TXT", "a"); if (lf) { fprintf(lf, "---- %s  %d channels, %d orders, voices %d, %s\n", name, song->nch, song->nord, nvoice, gmode ? "3dfx graphics" : "text screen"); fclose(lf); } }
+    lg_tick = lg_tickmax = lg_slice = lg_s0 = lg_ch = lg_wait = lg_framewall = lg_framemax = 0; lg_ticks = lg_s0n = lg_chn = lg_frames = lg_late = 0; lg_latemax = 0; lg_last = now();
     double t = now(), t0 = t, lastshow = 0; long ticks = 0; int ended = 0;
     while (1) {
         if (kbhit()) { int k = getkey(); if (k == K_Escape) break; if (k == K_Right) itp_hw_seek(pl, 1); if (k == K_Left) itp_hw_seek(pl, -1); if (gmode && k == 'g') gamma_set(ggamma - 0.1); if (gmode && k == 'G') gamma_set(ggamma + 0.1); if (k == '+' || k == '=') gain *= 1.12; if (k == '-') gain /= 1.12; if (gain > 3) gain = 3; if (gain < 0.05) gain = 0.05; }
+        double tk0 = now();
         if (!itp_hw_tick(pl)) { ended = 1; break; }
         if (tick_voices()) break;
         int tempo = itp_hw_tempo(pl); int tl = RATE * 5 / (tempo * 2);
@@ -431,9 +451,10 @@ static int play_song(const char *path, const char *name) {      /* 0 = ok, 1 = c
 #endif
         t += 2.5 / tempo;
         double w = now();
+        { double c = w - tk0; lg_tick += c; if (c > lg_tickmax) lg_tickmax = c; lg_ticks++; if (w - t > 0.005) { lg_late++; if (w - t > lg_latemax) lg_latemax = w - t; } if (w - lg_last >= 1.0) lg_write(w - t0, tempo); }
         if (w - t > 0.005) { glate++; if (w - t > glate_max) glate_max = w - t; }       /* the tick is late: statistics */
         if (!gmode && w - lastshow > 0.04) { draw_play(name, w - t0); lastshow = w; }
-        while (now() < t && !kbhit()) { if (gmode) { double w2 = now(); if (t - w2 > 0.0015) gfx_slice(t - 0.001); } }
+        { double wa = now(); while (now() < t && !kbhit()) { if (gmode) { double w2 = now(); if (t - w2 > 0.0015) gfx_slice(t - 0.001); } } lg_wait += now() - wa; }
         if (w - t > 0.5) t = w;     /* running late: do not rush to catch up */
     }
     stop_all();

@@ -10,6 +10,7 @@ static double now(void) { return (double)uclock() / UCLOCKS_PER_SEC; }
 int main(int argc, char **argv) {
     int frames = argc > 2 ? atoi(argv[2]) : 200, n = 0;
     if (gfx_open(argc > 1 && argv[1][0] != '-' ? argv[1] : NULL)) { printf("gfx_open: %s\n", gfx_error()); return 1; }
+    { double cu, tu; gfx_bench(&cu, &tu); printf("empty call %.1f us, rectangle %.1f us\n", cu, tu * 2); }
     double t0 = now();
     for (; n < frames && !kbhit(); n++) {
         gfx_begin(0x06080C);

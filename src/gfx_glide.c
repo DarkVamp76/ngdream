@@ -5,6 +5,7 @@
 #include "gfx.h"
 #include "le.h"
 #include <math.h>
+#include <time.h>
 #include "flat.h"
 
 static int blend_mode;
@@ -40,7 +41,7 @@ int gfx_open(const char *ovl) {
     le_use_linear(flat_base());
     if (!mod) { mod = le_load(ovl, err, sizeof err); if (!mod) { snprintf(errbuf, sizeof errbuf, "%s: %s", ovl, err); return 3; } }
     static const char *need[] = { "_GRGLIDEINIT@0", "_GRSSTQUERYHARDWARE@4", "_GRSSTSELECT@4", "_GRSSTWINOPEN@28", "_GRCOLORCOMBINE@20", "_GRCONSTANTCOLORVALUE@4",
-                                  "_GRBUFFERCLEAR@12", "_GRBUFFERSWAP@4", "_GRDRAWTRIANGLE@12", "_GRSSTWINCLOSE@0", "_GRGLIDESHUTDOWN@0", "_GRDEPTHBUFFERMODE@4", "_GRALPHACOMBINE@20", "_GRALPHABLENDFUNCTION@16", "_GRGAMMACORRECTIONVALUE@4" };
+                                  "_GRBUFFERCLEAR@12", "_GRBUFFERSWAP@4", "_GRDRAWTRIANGLE@12", "_GRSSTWINCLOSE@0", "_GRGLIDESHUTDOWN@0", "_GRDEPTHBUFFERMODE@4", "_GRALPHACOMBINE@20", "_GRALPHABLENDFUNCTION@16", "_GRGAMMACORRECTIONVALUE@4", "_GRBUFFERNUMPENDING@0" };
     for (unsigned i = 0; i < sizeof need / sizeof *need; i++) if (!F(need[i])) { snprintf(errbuf, sizeof errbuf, "%s: export %s missing", ovl, need[i]); return 4; }
     CALL0("_GRGLIDEINIT@0"); glide_up = 1;
     static uint32_t hw[1024]; memset(hw, 0, sizeof hw);
@@ -62,17 +63,41 @@ void gfx_close(void) {
 void gfx_begin(uint32_t rgb) { if (is_open) CALL("_GRBUFFERCLEAR@12", rgb & 0xFFFFFF, 0, 0xFFFF); }
 void gfx_end(void) { if (is_open) CALL("_GRBUFFERSWAP@4", 1); }
 
+int gfx_pending(void) { return is_open ? (int)CALL0("_GRBUFFERNUMPENDING@0") : 0; }
+void gfx_bench(double *call_us, double *tri_us) {
+    *call_us = *tri_us = 0; if (!is_open) return;
+    double t = (double)uclock() / UCLOCKS_PER_SEC;
+    for (int i = 0; i < 500; i++) CALL0("_GRBUFFERNUMPENDING@0");
+    *call_us = ((double)uclock() / UCLOCKS_PER_SEC - t) / 500 * 1e6;
+    t = (double)uclock() / UCLOCKS_PER_SEC;
+    for (int i = 0; i < 200; i++) gfx_rect_a(300 + (i % 20), 400 + (i / 20), 2, 2, 0x202020, 255);
+    *tri_us = ((double)uclock() / UCLOCKS_PER_SEC - t) / 400 * 1e6;     /* two triangles per rectangle */
+}
+static double nowg(void) { return (double)uclock() / UCLOCKS_PER_SEC; }
+void gfx_swaptest(double *swap_ms, double *done_ms, int interval) {
+    *swap_ms = *done_ms = 0; if (!is_open) return;
+    double t0 = nowg(), dsum = 0; int n = 10;
+    for (int i = 0; i < n; i++) {
+        double a = nowg();
+        CALL("_GRBUFFERSWAP@4", (uint32_t)interval);
+        while (CALL0("_GRBUFFERNUMPENDING@0") > 0) ;
+        dsum += nowg() - a;
+    }
+    *swap_ms = (nowg() - t0) / n * 1000.0; *done_ms = dsum / n * 1000.0;
+}
 void gfx_gamma(double gm) {
     if (!is_open) return;
     float f = (float)gm; uint32_t u; memcpy(&u, &f, 4);
     CALL("_GRGAMMACORRECTIONVALUE@4", u);
 }
-void gfx_blend(int additive) {
-    if (!is_open || additive == blend_mode) return;
-    blend_mode = additive;
+static int add_flag;
+static void apply_mode(int m) {                            /* 0 = alpha blending, 1 = additive, 2 = opaque: the card does not read the frame buffer, full fill rate */
+    if (!is_open || m == blend_mode) return;
+    blend_mode = m;
     /* grAlphaBlendFunction(rgb_src, rgb_dst, alpha_src, alpha_dst): SRC_ALPHA = 1, ONE = 4, ONE_MINUS_SRC_ALPHA = 5, ZERO = 0 */
-    CALL("_GRALPHABLENDFUNCTION@16", 1, additive ? 4 : 5, 0, 0);
+    CALL("_GRALPHABLENDFUNCTION@16", m == 2 ? 4 : 1, m == 2 ? 0 : (m == 1 ? 4 : 5), 0, 0);
 }
+void gfx_blend(int additive) { add_flag = additive; if (additive) apply_mode(1); }
 
 static void setc(Vtx *v, uint32_t rgb, int a) { v->r = (float)((rgb >> 16) & 255); v->g = (float)((rgb >> 8) & 255); v->b = (float)(rgb & 255); v->a = (float)a; }
 static void quad(float x0, float y0, float x1, float y1, uint32_t c0, int a0, uint32_t c1, int a1) {   /* vertical gradient c0 (top) .. c1 (bottom) */
@@ -90,6 +115,7 @@ static int clipbox(int *x, int *y, int *w, int *h) {
 }
 void gfx_grad(int x, int y, int w, int h, uint32_t ct, int at, uint32_t cb, int ab) {
     if (!is_open || w <= 0 || h <= 0) return;
+    apply_mode(add_flag ? 1 : (at >= 255 && ab >= 255) ? 2 : 0);
     quad((float)x, (float)y, (float)(x + w), (float)(y + h), ct, at, cb, ab);
 }
 void gfx_rect_a(int x, int y, int w, int h, uint32_t rgb, int a) { gfx_grad(x, y, w, h, rgb, a, rgb, a); }
@@ -103,18 +129,26 @@ void gfx_rrect(int x, int y, int w, int h, int r, uint32_t ct, int at, uint32_t 
     if (!is_open || w <= 0 || h <= 0) return;
     if (r * 2 > w) r = w / 2; if (r * 2 > h) r = h / 2;
     if (r <= 0) { gfx_grad(x, y, w, h, ct, at, cb, ab); return; }
+    #define GA(t) (at + (int)((ab - at) * (t)))
+    if (r <= 4) {                                        /* small radius: three quads, the side strips lose their corner rows */
+        int k = (r + 1) / 2; double tk = (double)k / h, tk2 = 1.0 - tk;
+        gfx_grad(x + r, y, w - 2 * r, h, ct, at, cb, ab);
+        gfx_grad(x, y + k, r, h - 2 * k, lerpc(ct, cb, tk), GA(tk), lerpc(ct, cb, tk2), GA(tk2));
+        gfx_grad(x + w - r, y + k, r, h - 2 * k, lerpc(ct, cb, tk), GA(tk), lerpc(ct, cb, tk2), GA(tk2));
+        return;
+    }
     for (int i = 0; i < r; i++) {                       /* the rows of the two rounded ends: inset from a circle */
         double dy = r - i - 0.5; int inset = r - (int)(sqrt((double)r * r - dy * dy) + 0.5);
         double t0 = (i + 0.5) / h, t1 = 1.0 - (i + 0.5) / h;
-        gfx_grad(x + inset, y + i, w - 2 * inset, 1, lerpc(ct, cb, t0), at + (int)((ab - at) * t0), lerpc(ct, cb, t0), at + (int)((ab - at) * t0));
-        gfx_grad(x + inset, y + h - 1 - i, w - 2 * inset, 1, lerpc(ct, cb, t1), at + (int)((ab - at) * t1), lerpc(ct, cb, t1), at + (int)((ab - at) * t1));
+        gfx_grad(x + inset, y + i, w - 2 * inset, 1, lerpc(ct, cb, t0), GA(t0), lerpc(ct, cb, t0), GA(t0));
+        gfx_grad(x + inset, y + h - 1 - i, w - 2 * inset, 1, lerpc(ct, cb, t1), GA(t1), lerpc(ct, cb, t1), GA(t1));
     }
     double t0 = (double)r / h, t1 = 1.0 - (double)r / h;
-    gfx_grad(x, y + r, w, h - 2 * r, lerpc(ct, cb, t0), at + (int)((ab - at) * t0), lerpc(ct, cb, t1), at + (int)((ab - at) * t1));
+    gfx_grad(x, y + r, w, h - 2 * r, lerpc(ct, cb, t0), GA(t0), lerpc(ct, cb, t1), GA(t1));
 }
 void gfx_glow(int cx, int cy, int r, uint32_t rgb, int a) {     /* a few additive squares of falling strength approximate a soft blob */
     if (!is_open) return;
-    int old = blend_mode; gfx_blend(1);
-    for (int k = 4; k >= 1; k--) { int rr = r * k / 4; gfx_rect_a(cx - rr, cy - rr, 2 * rr, 2 * rr, rgb, a / 6); }
-    gfx_blend(old < 0 ? 0 : old);
+    int old = add_flag; gfx_blend(1);
+    for (int k = 2; k >= 1; k--) { int rr = r * k / 2; gfx_rect_a(cx - rr, cy - rr, 2 * rr, 2 * rr, rgb, a / 3); }
+    gfx_blend(old); if (!old) apply_mode(0);
 }
