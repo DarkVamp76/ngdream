@@ -13,6 +13,14 @@ int sam_dat(int d) { if (wait_rf()) return -1; outportb(base, (unsigned char)d);
 int sam_get(void) { if (wait_te()) return -1; return inportb(base); }
 void sam_drain(void) { for (int i = 0; i < 64; i++) { if (inportb(base + 1) & 0x80) break; (void)inportb(base); } }
 
+int sam_probe(int b) { int ff = 0; for (int i = 0; i < 8; i++) if (inportb(b + 1) == 0xFF) ff++; return ff < 8; }
+
+int sam_find(void) {        /* read only: the idle status of the SAM9407 is B0h (measured); returns the base port, 0 = none of 300..340 looks like it */
+    static const int cand[5] = { 0x320, 0x300, 0x310, 0x330, 0x340 };
+    for (int i = 0; i < 5; i++) { int ok = 1; for (int k = 0; k < 8; k++) if (inportb(cand[i] + 1) != 0xB0) ok = 0; if (ok) return cand[i]; }
+    return 0;
+}
+
 int sam_init(int b) {
     base = b; sam_drain();
     if (sam_ctl(0x3F)) return -1;

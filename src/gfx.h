@@ -13,6 +13,13 @@ void        gfx_close(void);                       /* back to the text mode */
 void        gfx_begin(uint32_t rgb);               /* clear the frame */
 void        gfx_rect(int x, int y, int w, int h, uint32_t rgb);
 void        gfx_end(void);                         /* show the frame */
+/* colours are 0xRRGGBB, alpha 0..255; every shape is blended over what is there (gfx_blend(1): added, for glow) */
+void        gfx_blend(int additive);
+void        gfx_gamma(double g);                   /* gamma of the card (1.0 = linear); >1 brighter, <1 darker */
+void        gfx_rect_a(int x, int y, int w, int h, uint32_t rgb, int a);
+void        gfx_grad(int x, int y, int w, int h, uint32_t rgb_top, int a_top, uint32_t rgb_bot, int a_bot);                         /* vertical gradient */
+void        gfx_rrect(int x, int y, int w, int h, int r, uint32_t rgb_top, int a_top, uint32_t rgb_bot, int a_bot);                   /* rounded corners (radius r <= 12), vertical gradient */
+void        gfx_glow(int cx, int cy, int r, uint32_t rgb, int a);                                                                    /* soft round glow (additive) */
 #else
 static inline void gfx_set_exe(const char *a) { (void)a; }
 static inline int gfx_open(const char *o) { (void)o; return -1; }
@@ -21,4 +28,10 @@ static inline void gfx_close(void) {}
 static inline void gfx_begin(uint32_t c) { (void)c; }
 static inline void gfx_rect(int x, int y, int w, int h, uint32_t c) { (void)x; (void)y; (void)w; (void)h; (void)c; }
 static inline void gfx_end(void) {}
+static inline void gfx_blend(int a) { (void)a; }
+static inline void gfx_gamma(double g) { (void)g; }
+static inline void gfx_rect_a(int x, int y, int w, int h, uint32_t c, int a) { (void)x; (void)y; (void)w; (void)h; (void)c; (void)a; }
+static inline void gfx_grad(int x, int y, int w, int h, uint32_t c, int a, uint32_t d, int b) { (void)x; (void)y; (void)w; (void)h; (void)c; (void)a; (void)d; (void)b; }
+static inline void gfx_rrect(int x, int y, int w, int h, int r, uint32_t c, int a, uint32_t d, int b) { (void)x; (void)y; (void)w; (void)h; (void)r; (void)c; (void)a; (void)d; (void)b; }
+static inline void gfx_glow(int x, int y, int r, uint32_t c, int a) { (void)x; (void)y; (void)r; (void)c; (void)a; }
 #endif

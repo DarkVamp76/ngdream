@@ -4,6 +4,8 @@
 #include <stdint.h>
 
 int  sam_init(int base);                       /* base port (320h on the EWS64S); UART mode; 0 = ok */
+int  sam_find(void);                           /* read only search over 300h..340h for the idle status B0h; the base port, or 0 */
+int  sam_probe(int base);                      /* read only: 1 = something answers at the status port, 0 = floating bus (no card there) */
 int  sam_ctl(int c);                           /* control byte; 0 = ok, -1 = timeout */
 int  sam_dat(int d);                           /* data byte */
 int  sam_get(void);                            /* next answer byte, -1 = none */

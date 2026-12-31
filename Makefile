@@ -7,7 +7,7 @@ CFLAGS   ?= -O2 -march=k6 -w -Icore
 CORE      = core/it_load.c core/it_unpack.c core/it_replay.c core/period.c
 SAM       = src/sam9407.c
 
-all: build/GFXDEMO.EXE build/ITPLAY.EXE build/SAMCAL.EXE build/SAMRAW.EXE build/GLIDETST.EXE build/GLIDEINI.EXE
+all: build/PORTSCAN.EXE build/GFXDEMO.EXE build/ITPLAY.EXE build/SAMCAL.EXE build/SAMRAW.EXE build/GLIDETST.EXE build/GLIDEINI.EXE
 
 GFX       = src/gfx_glide.c src/le.c src/flat.c src/flat_thunk.S
 
@@ -23,6 +23,8 @@ build/GLIDEINI.EXE: src/glideini.c src/le.c src/flat.c src/flat_thunk.S | build
 	$(DJGPP_CC) $(CFLAGS) -o $@ src/glideini.c src/le.c src/flat.c src/flat_thunk.S
 build/GFXDEMO.EXE: src/gfxdemo.c src/gfx.h $(GFX) | build
 	$(DJGPP_CC) $(CFLAGS) -o $@ src/gfxdemo.c $(GFX) -lm
+build/PORTSCAN.EXE: src/portscan.c | build
+	$(DJGPP_CC) $(CFLAGS) -o $@ src/portscan.c
 build:
 	mkdir -p build
 

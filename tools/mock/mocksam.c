@@ -7,7 +7,7 @@
 typedef struct { int cross, open, started, mem, vol, main, pitch; uint32_t st, ls, le; } VV;
 static VV v[64]; long ncmd, nstart, nbad, maxpitch, minpitch = 1 << 30; uint32_t memend;
 #define BAD(x) do { nbad++; if (nbad < 10) fprintf(stderr, "BAD: %s (voice %d)\n", x, vn); } while (0)
-int sam_init(int b){return 0;} int sam_ctl(int c){return 0;} int sam_dat(int d){return 0;} int sam_get(void){return 0;} void sam_drain(void){}
+int sam_init(int b){return 0;} int sam_probe(int b){return 1;} int sam_find(void){return 0x320;} int sam_ctl(int c){return 0;} int sam_dat(int d){return 0;} int sam_get(void){return 0;} void sam_drain(void){}
 int sam_wr(uint32_t a,const uint16_t*s,int n){ if (a+n>memend) memend=a+n; return 0; } int sam_rd(uint32_t a,uint16_t*d,int n){return 0;}
 int sam_voice_open(int vn){ int c=(vn&0x80)!=0; vn&=0x7F; v[vn].open=1; v[vn].cross=c; return 0; } int sam_voice_close(int vn){ vn&=0x7F; memset(&v[vn],0,sizeof v[vn]); return 0; }
 int sam_voice_stop(int vn){ ncmd++; if(!v[vn].open)BAD("stop unopened"); memset(&v[vn].started,0,sizeof(VV)-offsetof(VV,started)); return 0; }
