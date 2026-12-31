@@ -2,7 +2,7 @@
  * the card mixes the voices in hardware. GPL-3.0-or-later.
  *
  *   ITPLAY [file.it | -] [port=320] [voices=55] [gain=0.5] [text | glide[=path\GLIDE2X.OVL]]     (no file or '-': file browser)
- *   Graphics: with GLIDE2X.OVL in the current directory (or glide=path) the play screen is drawn on a 3dfx card; 'text' forces the text screen.
+ *   Graphics: with GLIDE2X.OVL in the current directory or next to the program (or glide=path) the play screen is drawn on a 3dfx card; 'text' forces the text screen.
  *
  * ESC quits. The card must have been initialised with the TerraTec init tool, effects off (see the project notes). */
 #include <stdio.h>
@@ -255,7 +255,7 @@ static double level_step(int ch) {     /* updates lvl[ch] / panpos[ch] from the 
     double f = (lvl[ch] + 50.0) / 44.0; return f < 0 ? 0 : f > 1 ? 1 : f;
 }
 
-static int gfx_mode; static const char *gfx_ovl;   /* gfx_mode: 0 = automatic (GLIDE2X.OVL in the current directory), 1 = glide wanted (error shown), 2 = text only */
+static int gfx_mode; static const char *gfx_ovl;   /* gfx_mode: 0 = automatic (GLIDE2X.OVL in the current directory or next to the program; no message if there is none), 1 = glide wanted (error shown), 2 = text only */
 static int gmode;        /* 1 = the play screen is drawn through the graphics layer (3dfx) instead of the text screen */
 static void draw_play_gfx(double elapsed) {
     (void)elapsed;
@@ -475,6 +475,7 @@ int main(int argc, char **argv) {
     int base = argc > 2 ? (int)strtol(argv[2], 0, 16) : 0x320;
     if (argc > 3) nvoice = atoi(argv[3]);
     if (argc > 4) gain = atof(argv[4]);
+    gfx_set_exe(argv[0]);
     if (argc > 5) { if (!strcmp(argv[5], "text")) gfx_mode = 2; else if (!strncmp(argv[5], "glide", 5)) { gfx_mode = 1; if (argv[5][5] == '=') gfx_ovl = argv[5] + 6; else if (argc > 6) gfx_ovl = argv[6]; } }   /* glide=path or: glide path */
     if (nvoice < 1) nvoice = 1;
     if (nvoice > 62) nvoice = 62;
@@ -483,7 +484,6 @@ int main(int argc, char **argv) {
     for (int v = nvoice - 1; v >= 0 && !nocard; v--) { if (sam_voice_open(v)) { printf("voice open failed\n"); return 1; } freev[nfree++] = v; }
     for (int i = 0; i < NSLOT; i++) slot[i].hw[0] = slot[i].hw[1] = -1;
     textmode3(1);
-    if (gfx_mode == 1) { char b[300]; snprintf(b, sizeof b, "graphics: glide, ovl = %s  (argc %d)", gfx_ovl ? gfx_ovl : "GLIDE2X.OVL in the current directory", argc); message(b); }
     int rc = 0;
     if (file) rc = play_song(file, file);
     else {

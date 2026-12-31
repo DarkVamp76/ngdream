@@ -5,7 +5,8 @@
 #define GFX_W 640
 #define GFX_H 480
 #ifdef __DJGPP__
-/* ovl: path of a GLIDE2X.OVL, or NULL = GLIDE2X.OVL in the current directory.  0 = ok, else message in gfx_error() */
+/* ovl: path of a GLIDE2X.OVL, or NULL = GLIDE2X.OVL in the current directory, then in the folder of the program.  0 = ok, else message in gfx_error() */
+void        gfx_set_exe(const char *argv0);        /* the folder of the program is searched for GLIDE2X.OVL as well */
 int         gfx_open(const char *ovl);
 const char *gfx_error(void);
 void        gfx_close(void);                       /* back to the text mode */
@@ -13,6 +14,7 @@ void        gfx_begin(uint32_t rgb);               /* clear the frame */
 void        gfx_rect(int x, int y, int w, int h, uint32_t rgb);
 void        gfx_end(void);                         /* show the frame */
 #else
+static inline void gfx_set_exe(const char *a) { (void)a; }
 static inline int gfx_open(const char *o) { (void)o; return -1; }
 static inline const char *gfx_error(void) { return "no graphics in this build"; }
 static inline void gfx_close(void) {}

@@ -15,12 +15,26 @@ static uint32_t call(const char *n, const uint32_t *a, int na) { uint32_t f = F(
 #define CALL(name, ...) ({ uint32_t a_[] = { __VA_ARGS__ }; call(name, a_, sizeof a_ / sizeof a_[0]); })
 #define CALL0(name) call(name, 0, 0)
 
+static char exedir[260];
+void gfx_set_exe(const char *argv0) {      /* keeps the folder part, with its trailing separator */
+    exedir[0] = 0; if (!argv0) return;
+    const char *a = strrchr(argv0, '\\'), *b = strrchr(argv0, '/'); if (b > a) a = b;
+    if (a && (size_t)(a - argv0) + 2 < sizeof exedir) { memcpy(exedir, argv0, a - argv0 + 1); exedir[a - argv0 + 1] = 0; }
+}
+
 const char *gfx_error(void) { return errbuf; }
 
 int gfx_open(const char *ovl) {
     char err[160];
     if (is_open) return 0;
-    if (!ovl) { FILE *f = fopen("GLIDE2X.OVL", "rb"); if (!f) { strcpy(errbuf, "GLIDE2X.OVL not found in the current directory"); return 1; } fclose(f); ovl = "GLIDE2X.OVL"; }
+    static char found[300];
+    if (!ovl) {
+        FILE *f = fopen("GLIDE2X.OVL", "rb");
+        if (f) ovl = "GLIDE2X.OVL";
+        else if (exedir[0]) { snprintf(found, sizeof found, "%sGLIDE2X.OVL", exedir); f = fopen(found, "rb"); if (f) ovl = found; }
+        if (!f) { strcpy(errbuf, "GLIDE2X.OVL not found (current directory, folder of the program)"); return 1; }
+        fclose(f);
+    }
     int r = flat_init(); if (r) { snprintf(errbuf, sizeof errbuf, "flat segments failed (%d)", r); return 2; }
     le_use_linear(flat_base());
     if (!mod) { mod = le_load(ovl, err, sizeof err); if (!mod) { snprintf(errbuf, sizeof errbuf, "%s: %s", ovl, err); return 3; } }
