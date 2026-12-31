@@ -38,9 +38,8 @@ void ews_begin(double ang, double tilt, double act, int cx, int cy, int w) {
     for (int i = 0; i < 12; i++) { xf(ews_tv, i, tvx[i], &tsx[i], &tsy[i], &tsw[i]); xf(ews_bv, i, bvx[i], &bsx[i], &bsy[i], &bsw[i]); }
     front = ca_ * ct_ > 0;
     nit = 0; ipos = 0;
-    it[nit].t = -1; it[nit++].z = 0;                        /* the board */
-    it[nit].t = -2; it[nit++].z = 0;                        /* its picture */
-    if (front) {
+    if (front) { it[nit].t = -1; it[nit++].z = 0; it[nit].t = -2; it[nit++].z = 0; }       /* the board and its picture first, the parts on top */
+    {
         int k0 = nit;
         for (int t = 0; t < EWS_NT; t++) {
             int a = ews_i[3 * t], b = ews_i[3 * t + 1], c = ews_i[3 * t + 2];
@@ -52,6 +51,7 @@ void ews_begin(double ang, double tilt, double act, int cx, int cy, int w) {
         }
         qsort(it + k0, nit - k0, sizeof *it, cmpz);
     }
+    if (!front) { it[nit].t = -1; it[nit++].z = 0; it[nit].t = -2; it[nit++].z = 0; }    /* seen from behind the board hides the parts, only the bracket sticks out */
 }
 
 static uint32_t col(int vc, float sh, int boost) {
