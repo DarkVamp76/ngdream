@@ -38,6 +38,13 @@ static ITSong *song; static ITPlayer *pl; static SmpMem *mem;
 static Slot slot[NSLOT];
 static int nvoice = 55, freev[64], nfree, vmode[64];   /* vmode: 0 normal, 1 opened as cross-bank voice (samples > 256K words) */
 static double gain = 0.5;
+static char *was_stereo;      /* per sample: 1 = mixed down from a stereo sample, played in the centre whatever the channel pan is */
+
+/* left / right gain the voice really gets: samples that were stereo stand in the middle (same total level) */
+static void eff_gains(const ITHwVoice *h, double *gl, double *gr) {
+    *gl = fabs(h->gl); *gr = fabs(h->gr);
+    if (was_stereo && was_stereo[h->smp - song->smp]) { double c = (*gl + *gr) * 0.5; *gl = *gr = c; }
+}
 
 static double now(void) { return (double)uclock() / UCLOCKS_PER_SEC; }
 
@@ -93,7 +100,7 @@ static int hwalloc(int cross) {
 static void hwfree(int v) { sam_voice_stop(v); freev[nfree++] = v; }
 
 static void gains(const ITHwVoice *h, int *vol, int *ml, int *mr, int stereo, int side) {
-    double gl = fabs(h->gl) * gain, gr = fabs(h->gr) * gain;
+    double gl, gr; eff_gains(h, &gl, &gr); gl *= gain; gr *= gain;
     double mx = gl > gr ? gl : gr;
     if (stereo) { /* left data only to the left, right data only to the right */
         double g = side == 0 ? gl : gr; mx = g; gl = side == 0 ? g : 0; gr = side == 0 ? 0 : g;
@@ -163,7 +170,7 @@ static int tick_voices(void) {
     memset(chl, 0, sizeof chl); memset(chr_, 0, sizeof chr_);
     for (int i = 0; i < NSLOT; i++) {
         itp_hw_get(pl, i, &h[i]);
-        if (h[i].active) { int ch = i < 64 ? i : (h[i].master > 0 ? h[i].master - 1 : -1); if (ch >= 0 && ch < 64) { chl[ch] += fabs(h[i].gl); chr_[ch] += fabs(h[i].gr); } }
+        if (h[i].active) { int ch = i < 64 ? i : (h[i].master > 0 ? h[i].master - 1 : -1); if (ch >= 0 && ch < 64) { double el, er; eff_gains(&h[i], &el, &er); chl[ch] += el; chr_[ch] += er; } }
         if (h[i].active && (h[i].gl != 0 || h[i].gr != 0) && mem[h[i].smp - song->smp].up) {
             double L = fabs(h[i].gl) > fabs(h[i].gr) ? fabs(h[i].gl) : fabs(h[i].gr);
             c[nc].sl = i; c[nc].cost = (h[i].smp->data2 ? 2 : 1) * (iscross(h[i].smp) ? 2 : 1);
@@ -297,9 +304,11 @@ static int play_song(const char *path, const char *name) {      /* 0 = ok, 1 = c
     status("loading ...");
     int err = 0; song = it_load(buf, n, &err); free(buf);
     if (!song) { message("not an Impulse Tracker module (or out of memory)"); return 0; }
+    free(was_stereo); was_stereo = calloc(song->nsmp + 1, 1);
     for (int i = 1; i <= song->nsmp; i++) {        /* stereo samples are mixed down to mono: one card voice instead of two */
         ITSmp *m = &song->smp[i];
         if (!m->data || !m->data2) continue;
+        was_stereo[i] = 1;
         for (uint32_t k = 0; k < m->len; k++) {
             if (m->is16) ((int16_t *)m->data)[k] = (int16_t)(((int)((int16_t *)m->data)[k] + ((int16_t *)m->data2)[k]) / 2);
             else ((int8_t *)m->data)[k] = (int8_t)(((int)((int8_t *)m->data)[k] + ((int8_t *)m->data2)[k]) / 2);
