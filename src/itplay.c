@@ -1,7 +1,8 @@
 /* IT player for DOS on the Terratec EWS64S (Dream SAM9407): the ngPlayer IT engine runs the tick logic,
  * the card mixes the voices in hardware. GPL-3.0-or-later.
  *
- *   ITPLAY [file.it | -] [port=320] [voices=55] [gain=0.5]     (no file or '-': file browser)
+ *   ITPLAY [file.it | -] [port=320] [voices=55] [gain=0.5] [text | glide[=path\GLIDE2X.OVL]]     (no file or '-': file browser)
+ *   Graphics: with GLIDE2X.OVL in the current directory (or glide=path) the play screen is drawn on a 3dfx card; 'text' forces the text screen.
  *
  * ESC quits. The card must have been initialised with the TerraTec init tool, effects off (see the project notes). */
 #include <stdio.h>
@@ -19,6 +20,7 @@
 #include <keys.h>
 #include "../core/it.h"
 #include "sam9407.h"
+#include "gfx.h"
 
 #define NSLOT 192
 #define TAIL 16u                 /* zero words behind every sample: one-shots loop over them */
@@ -245,6 +247,45 @@ static double lvl[64];      /* displayed level in dB (falls slowly) */
 static double panpos[64];   /* 0 = left .. 1 = right, kept while a channel is silent */
 static int panlive[64];
 
+static double level_step(int ch) {     /* updates lvl[ch] / panpos[ch] from the card voices, returns the bar fill 0..1 */
+    double L = chl[ch] * gain, R = chr_[ch] * gain, mx = L > R ? L : R;
+    double db = mx > 1e-6 ? 20.0 * log10(mx) : -99.0;
+    if (db > lvl[ch]) lvl[ch] = db; else { lvl[ch] -= 1.5; if (lvl[ch] < -99) lvl[ch] = -99; if (db > lvl[ch]) lvl[ch] = db; }
+    if (L + R > 1e-6) { panpos[ch] = R / (L + R); panlive[ch] = 1; }
+    double f = (lvl[ch] + 50.0) / 44.0; return f < 0 ? 0 : f > 1 ? 1 : f;
+}
+
+static int gfx_mode; static const char *gfx_ovl;   /* gfx_mode: 0 = automatic (GLIDE2X.OVL in the current directory), 1 = glide wanted (error shown), 2 = text only */
+static int gmode;        /* 1 = the play screen is drawn through the graphics layer (3dfx) instead of the text screen */
+static void draw_play_gfx(double elapsed) {
+    (void)elapsed;
+    int o, p, r; itp_pos(pl, &o, &p, &r);
+    gfx_begin(0x06080C);
+    int nch = song->nch > 0 ? (song->nch > 64 ? 64 : song->nch) : 1;
+    /* top: position in the song (orders), under it the gain */
+    gfx_rect(20, 14, 600, 8, 0x1A2030);
+    gfx_rect(20, 14, song->nord > 0 ? (int)(600.0 * (o + 1) / song->nord) : 0, 8, 0x3C78C8);
+    double g = log(gain / 0.05) / log(3.0 / 0.05); g = g < 0 ? 0 : g > 1 ? 1 : g;
+    gfx_rect(20, 28, 200, 4, 0x1A2030); gfx_rect(20, 28, (int)(200 * g), 4, 0xC8A03C);
+    gfx_rect(620 - 200, 28, 200, 4, 0x1A2030); gfx_rect(620 - (int)(200.0 * used_now / (nvoice > 0 ? nvoice : 1)), 28, (int)(200.0 * used_now / (nvoice > 0 ? nvoice : 1)), 4, 0x3CC8A0);
+    int cols = nch > 32 ? 2 : 1, rows = (nch + cols - 1) / cols;
+    int rowh = 420 / rows; if (rowh > 16) rowh = 16;
+    int colw = 600 / cols, panw = 56, barw = colw - panw - 14;
+    for (int ch = 0; ch < nch; ch++) {
+        int cx = 20 + (ch / rows) * colw, cy = 44 + (ch % rows) * rowh, bh = rowh - 3;
+        double f = level_step(ch);
+        gfx_rect(cx, cy, barw, bh, 0x141A24);
+        int fill = (int)(f * barw + 0.5), g1 = (int)(0.62 * barw), g2 = (int)(0.85 * barw);
+        gfx_rect(cx, cy, fill < g1 ? fill : g1, bh, 0x28C850);
+        if (fill > g1) gfx_rect(cx + g1, cy, (fill < g2 ? fill : g2) - g1, bh, 0xE0C830);
+        if (fill > g2) gfx_rect(cx + g2, cy, fill - g2, bh, 0xE03C32);
+        int px = cx + barw + 8;
+        gfx_rect(px, cy + bh / 2, panw, 1, 0x303A4C); gfx_rect(px + panw / 2, cy, 1, bh, 0x303A4C);
+        if (panlive[ch]) { int m = (int)(panpos[ch] * (panw - 4) + 0.5); gfx_rect(px + m, cy, 4, bh, f > 0.02 ? 0x50E0F0 : 0x4A5870); }
+    }
+    gfx_end();
+}
+
 static void draw_play(const char *name, double elapsed) {
     int o, p, r; itp_pos(pl, &o, &p, &r);
     cls(ATTR(C_GREY, C_BLACK));
@@ -322,6 +363,11 @@ static int play_song(const char *path, const char *name) {      /* 0 = ok, 1 = c
     wanted_peak = stolen_total = stolen_all = stolen_loud = used_now = fail = 0;
     memset(lvl, 0, sizeof lvl); for (int i = 0; i < 64; i++) lvl[i] = -99; memset(panlive, 0, sizeof panlive);
     pl = itp_new(song, RATE);
+    gmode = 0;
+    if (gfx_mode != 2) {
+        if (!gfx_open(gfx_ovl)) gmode = 1;
+        else if (gfx_mode == 1) { message(gfx_error()); }
+    }
     double t = now(), t0 = t, lastshow = 0; long ticks = 0; int ended = 0;
     while (1) {
         if (kbhit()) { int k = getkey(); if (k == K_Escape) break; if (k == K_Right) itp_hw_seek(pl, 1); if (k == K_Left) itp_hw_seek(pl, -1); if (k == '+' || k == '=') gain *= 1.12; if (k == '-') gain /= 1.12; if (gain > 3) gain = 3; if (gain < 0.05) gain = 0.05; }
@@ -336,11 +382,12 @@ static int play_song(const char *path, const char *name) {      /* 0 = ok, 1 = c
 #endif
         t += 2.5 / tempo;
         double w = now();
-        if (w - lastshow > 0.04) { draw_play(name, w - t0); lastshow = w; }
+        if (w - lastshow > 0.04) { if (gmode) draw_play_gfx(w - t0); else draw_play(name, w - t0); lastshow = w; }
         while (now() < t && !kbhit()) ;
         if (w - t > 0.5) t = w;     /* running late: do not rush to catch up */
     }
     stop_all();
+    if (gmode) { gfx_close(); gmode = 0; textmode3(1); }
     itp_free(pl); pl = NULL; it_free(song); song = NULL; free(mem); mem = NULL;
     if (fail) { message("card command timeout - run the init tool again"); return 1; }
     (void)ended;
@@ -428,6 +475,7 @@ int main(int argc, char **argv) {
     int base = argc > 2 ? (int)strtol(argv[2], 0, 16) : 0x320;
     if (argc > 3) nvoice = atoi(argv[3]);
     if (argc > 4) gain = atof(argv[4]);
+    if (argc > 5) { if (!strcmp(argv[5], "text")) gfx_mode = 2; else if (!strncmp(argv[5], "glide", 5)) { gfx_mode = 1; if (argv[5][5] == '=') gfx_ovl = argv[5] + 6; else if (argc > 6) gfx_ovl = argv[6]; } }   /* glide=path or: glide path */
     if (nvoice < 1) nvoice = 1;
     if (nvoice > 62) nvoice = 62;
     int nocard = base == 0;          /* port 0: no card access (UI test without hardware) */
@@ -435,6 +483,7 @@ int main(int argc, char **argv) {
     for (int v = nvoice - 1; v >= 0 && !nocard; v--) { if (sam_voice_open(v)) { printf("voice open failed\n"); return 1; } freev[nfree++] = v; }
     for (int i = 0; i < NSLOT; i++) slot[i].hw[0] = slot[i].hw[1] = -1;
     textmode3(1);
+    if (gfx_mode == 1) { char b[300]; snprintf(b, sizeof b, "graphics: glide, ovl = %s  (argc %d)", gfx_ovl ? gfx_ovl : "GLIDE2X.OVL in the current directory", argc); message(b); }
     int rc = 0;
     if (file) rc = play_song(file, file);
     else {

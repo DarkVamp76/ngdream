@@ -7,10 +7,12 @@ CFLAGS   ?= -O2 -march=k6 -w -Icore
 CORE      = core/it_load.c core/it_unpack.c core/it_replay.c core/period.c
 SAM       = src/sam9407.c
 
-all: build/ITPLAY.EXE build/SAMCAL.EXE build/SAMRAW.EXE build/GLIDETST.EXE build/GLIDEINI.EXE
+all: build/GFXDEMO.EXE build/ITPLAY.EXE build/SAMCAL.EXE build/SAMRAW.EXE build/GLIDETST.EXE build/GLIDEINI.EXE
 
-build/ITPLAY.EXE: src/itplay.c src/stubs.c $(SAM) $(CORE) | build
-	$(DJGPP_CC) $(CFLAGS) -o $@ src/itplay.c src/stubs.c $(SAM) $(CORE) -lm
+GFX       = src/gfx_glide.c src/le.c src/flat.c src/flat_thunk.S
+
+build/ITPLAY.EXE: src/itplay.c src/stubs.c src/gfx.h $(SAM) $(CORE) $(GFX) | build
+	$(DJGPP_CC) $(CFLAGS) -o $@ src/itplay.c src/stubs.c $(SAM) $(CORE) $(GFX) -lm
 build/SAMCAL.EXE: src/samcal.c $(SAM) | build
 	$(DJGPP_CC) $(CFLAGS) -o $@ src/samcal.c $(SAM)
 build/SAMRAW.EXE: src/samraw.c $(SAM) | build
@@ -19,6 +21,8 @@ build/GLIDETST.EXE: src/glidetest.c src/le.c | build
 	$(DJGPP_CC) $(CFLAGS) -o $@ src/glidetest.c src/le.c
 build/GLIDEINI.EXE: src/glideini.c src/le.c src/flat.c src/flat_thunk.S | build
 	$(DJGPP_CC) $(CFLAGS) -o $@ src/glideini.c src/le.c src/flat.c src/flat_thunk.S
+build/GFXDEMO.EXE: src/gfxdemo.c src/gfx.h $(GFX) | build
+	$(DJGPP_CC) $(CFLAGS) -o $@ src/gfxdemo.c $(GFX) -lm
 build:
 	mkdir -p build
 
