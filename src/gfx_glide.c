@@ -175,6 +175,13 @@ void gfx_rrect(int x, int y, int w, int h, int r, uint32_t ct, int at, uint32_t 
     double t0 = (double)r / h, t1 = 1.0 - (double)r / h;
     gfx_grad(x, y + r, w, h - 2 * r, lerpc(ct, cb, t0), GA(t0), lerpc(ct, cb, t1), GA(t1));
 }
+void gfx_line(float x0, float y0, float x1, float y1, uint32_t rgb, int a) {
+    if (!is_open) return;
+    static Vtx l[2]; apply_mode(add_flag ? 1 : (a >= 255 ? 2 : 0));
+    l[0].x = x0; l[0].y = y0; l[1].x = x1; l[1].y = y1;
+    for (int i = 0; i < 2; i++) { setc(&l[i], rgb, a); l[i].oow = 1.0f; }
+    CALL("_GRDRAWLINE@8", flat_lin(&l[0]), flat_lin(&l[1]));
+}
 static void tquad(float x0, float y0, float x1, float y1, float s0, float t0, float s1, float t1, uint32_t rgb, int a) {     /* a quad textured with a part of the atlas (alpha only) */
     static Vtx q[4];
     float xs[4] = { x0, x1, x1, x0 }, ys[4] = { y0, y0, y1, y1 }, ss[4] = { s0, s1, s1, s0 }, ts[4] = { t0, t0, t1, t1 };

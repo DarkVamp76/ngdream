@@ -175,6 +175,7 @@ static double smp_peak(const ITHwVoice *h) {      /* the peak of the sample in t
     }
     return best;
 }
+static ITHwVoice scv[64]; static double scgain[64];     /* per channel: its loudest voice of the last tick (for the scopes) */
 static double chl[64], chr_[64];   /* per channel: summed left / right gain of its voices (for the display) */
 static int wanted_peak, stolen_total, stolen_all, stolen_loud, used_now, fail;
 
@@ -184,10 +185,10 @@ static void record_exp(void) {      /* after the engine moved the positions on: 
 
 static int tick_voices(void) {
     ITHwVoice h[NSLOT]; Cand c[NSLOT]; int nc = 0; char sel[NSLOT] = {0};
-    memset(chl, 0, sizeof chl); memset(chr_, 0, sizeof chr_);
+    memset(chl, 0, sizeof chl); memset(chr_, 0, sizeof chr_); memset(scgain, 0, sizeof scgain);
     for (int i = 0; i < NSLOT; i++) {
         itp_hw_get(pl, i, &h[i]);
-        if (h[i].active) { int ch = i < 64 ? i : (h[i].master > 0 ? h[i].master - 1 : -1); if (ch >= 0 && ch < 64) { double el, er; if (smp_t) smp_t[h[i].smp - song->smp] = now(); eff_gains(&h[i], &el, &er); chl[ch] += el; chr_[ch] += er; double pk = smp_peak(&h[i]) * (el > er ? el : er); if (pk > chpk_acc[ch]) chpk_acc[ch] = pk; } }
+        if (h[i].active) { int ch = i < 64 ? i : (h[i].master > 0 ? h[i].master - 1 : -1); if (ch >= 0 && ch < 64) { double el, er; if (smp_t) smp_t[h[i].smp - song->smp] = now(); eff_gains(&h[i], &el, &er); chl[ch] += el; chr_[ch] += er; double pk = smp_peak(&h[i]) * (el > er ? el : er); if (pk > chpk_acc[ch]) chpk_acc[ch] = pk; if ((el > er ? el : er) > scgain[ch]) { scgain[ch] = el > er ? el : er; scv[ch] = h[i]; } } }
         if (h[i].active && (h[i].gl != 0 || h[i].gr != 0) && mem[h[i].smp - song->smp].up) {
             double L = fabs(h[i].gl) > fabs(h[i].gr) ? fabs(h[i].gl) : fabs(h[i].gr);
             c[nc].sl = i; c[nc].cost = (h[i].smp->data2 ? 2 : 1) * (iscross(h[i].smp) ? 2 : 1);
@@ -306,7 +307,7 @@ static int gview;                                  /* 0..7 = F1..F8 */
 static int fo_, fp_, fr_;                          /* position of the song when the current frame was started: all slices of a frame use it */
 static int pv_ch0;                                 /* pattern view: first channel shown */
 static const char *const VIEWNAME[8] = { "Channels", "Pattern", "Song", "Keys", "Scopes", "Orb", "Voxel", "Mixer" };
-static const int VIEWOK[8] = { 1, 1, 1, 1, 0, 0, 0, 0 };
+static const int VIEWOK[8] = { 1, 1, 1, 1, 1, 0, 0, 0 };
 static const uint32_t FXCOL[6] = { 0x4D5980, 0xFFC247, 0x3DE0FF, 0xFF5CCC, 0xFF7359, 0x59F28C };
 
 static char ch_note[64][4]; static double ch_note_t[64]; static char ch_fx[64][28]; static uint8_t ch_fxcls[64]; static double ch_fx_t[64];
@@ -391,6 +392,7 @@ static int view_stages(void) {
     case 0: return view_nch();
     case 1: return 1 + PV_R;
     case 2: return 1 + SV_R;
+    case 4: return view_nch();
     default: return 1;
     }
 }
@@ -476,6 +478,39 @@ static void view_song(int stage) {
     }
     if (i == SV_R - 1 && song->nsmp > 2 * SV_R) { snprintf(b, sizeof b, "+ %d more", song->nsmp - 2 * SV_R); gfx_text(616 - gfx_text_w(0.75, b), y, 0.75, 0x4D5980, 255, b); }
 }
+
+static double smp_at(const ITHwVoice *v, double idx) {       /* the sample at a position, -1..1; loops wrap, beyond the end 0 */
+    const ITSmp *m = v->smp;
+    if (idx >= (double)m->len) { if (!v->loop || v->le <= v->ls) return 0; idx = v->ls + fmod(idx - v->ls, (double)(v->le - v->ls)); }
+    if (idx < 0) return 0;
+    return m->is16 ? ((const int16_t *)m->data)[(uint32_t)idx] / 32768.0 : ((const int8_t *)m->data)[(uint32_t)idx] / 128.0;
+}
+static void view_scopes(int stage) {
+    int nch = view_nch(), ch = stage - 1;
+    int cols = 1; double best = 0;                                   /* the tile grid with the best tiles of about 2.2 : 1 */
+    for (int c = 1; c <= 8; c++) { int rws = (nch + c - 1) / c; double w = 592.0 / c, h = (V_BOT - V_TOP) / (double)rws, q = w / 2.2 < h ? w / 2.2 : h; if (q > best) { best = q; cols = c; } }
+    int rows = (nch + cols - 1) / cols, gap = 4;
+    int tw = 592 / cols - gap, th = (V_BOT - V_TOP) / rows - gap;
+    int tx = 24 + (ch % cols) * (592 / cols), ty = V_TOP + (ch / cols) * ((V_BOT - V_TOP) / rows);
+    uint32_t lc = PAL_VC[ch % 3];
+    gfx_rrect(tx, ty, tw, th, 4, PAL_FAINT, 22, PAL_FAINT, 22);
+    if (th >= 24) { char nb[8]; snprintf(nb, sizeof nb, "%02d", ch + 1); gfx_text(tx + 4, ty + 2, 0.625, 0x4D5980, 255, nb); }
+    double mid = ty + th / 2.0, half = th / 2.0 - 3;
+    gfx_rect_a(tx + 2, (int)mid, tw - 4, 1, PAL_FAINT, 90);
+    const ITHwVoice *v = &scv[ch];
+    if (scgain[ch] < 1e-4 || !v->smp || !v->smp->data || v->smp->len < 2) return;
+    double span = v->step * 700.0, g = scgain[ch] / 0.12; if (g > 1) g = 1;
+    double stp = span / 300.0; if (stp < 1) stp = 1; double start = v->pos;
+    for (double j = 0; j < 300; j++) { double idx = v->pos + j * stp; if (smp_at(v, idx - stp) < 0 && smp_at(v, idx) >= 0) { start = idx; break; } }   /* trigger: a rising zero crossing */
+    int np = tw / 4; if (np > 96) np = 96; if (np < 16) np = 16;
+    double lv = glv[ch]; uint32_t col = mixc(lc, 0xFFFFFF, 0.15 + 0.5 * lv);
+    float px = 0, py = 0;
+    for (int k = 0; k < np; k++) {
+        float x = (float)(tx + 3 + (double)(tw - 6) * k / (np - 1)), y = (float)(mid - smp_at(v, start + span * k / (np - 1)) * g * half);
+        if (k) { gfx_line(px, py, x, y, col, 255); if (tw > 120) gfx_line(px, py + 1, x, y + 1, col, 255); }
+        px = x; py = y;
+    }
+}
 static void view_keys(void) {
     static const char *const K[][2] = { { "F1 .. F8", "switch the view" }, { "Left / Right", "previous / next order" }, { "PgUp / PgDn", "pattern view: other channels" }, { "+ / -", "gain" },
                                        { "g / G", "gamma darker / lighter" }, { "ESC", "stop and back to the file list" } };
@@ -520,7 +555,7 @@ static void draw_play_stage(int stage) {
         return;
     }
     if (stage > view_stages()) { gfx_end(); return; }
-    switch (gview) { case 0: view_channels(stage); break; case 1: view_pattern(stage); break; case 2: view_song(stage); break; case 3: view_keys(); break; default: view_soon(); break; }
+    switch (gview) { case 0: view_channels(stage); break; case 1: view_pattern(stage); break; case 2: view_song(stage); break; case 3: view_keys(); break; case 4: view_scopes(stage); break; default: view_soon(); break; }
 }
 
 /* a log line per second in ITLOG.TXT: what the tick loop and the drawing cost */
