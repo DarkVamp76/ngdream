@@ -56,9 +56,11 @@ int flat_init(void) {
     cs_flat = first; ds_flat = first + inc;
     int ra_cs = __dpmi_get_descriptor_access_rights(_my_cs()), ra_ds = __dpmi_get_descriptor_access_rights(_my_ds());
     if (ra_cs < 0 || ra_ds < 0) return -3;
+    /* rights first (they may clear the granularity bit), then base and limit */
+    if (__dpmi_set_descriptor_access_rights(cs_flat, ra_cs) < 0 || __dpmi_set_descriptor_access_rights(ds_flat, ra_ds) < 0) return -6;
     if (__dpmi_set_segment_base_address(cs_flat, 0) < 0 || __dpmi_set_segment_limit(cs_flat, 0xFFFFFFFFu) < 0) return -4;
     if (__dpmi_set_segment_base_address(ds_flat, 0) < 0 || __dpmi_set_segment_limit(ds_flat, 0xFFFFFFFFu) < 0) return -5;
-    if (__dpmi_set_descriptor_access_rights(cs_flat, ra_cs) < 0 || __dpmi_set_descriptor_access_rights(ds_flat, ra_ds) < 0) return -6;
+    if (__dpmi_get_segment_limit(cs_flat) != 0xFFFFFFFFu || __dpmi_get_segment_limit(ds_flat) != 0xFFFFFFFFu) return -9;
     uint8_t *raw = malloc(stack_size + 64); if (!raw) return -7;
     stack_buf = (uint8_t *)(((uintptr_t)raw + 15) & ~(uintptr_t)15);
     stub = malloc(16); if (!stub) return -8;
