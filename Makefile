@@ -7,7 +7,7 @@ CFLAGS   ?= -O2 -march=k6 -w -Icore
 CORE      = core/it_load.c core/it_unpack.c core/it_replay.c core/period.c
 SAM       = src/sam9407.c
 
-all: build/ITPLAY.EXE build/SAMCAL.EXE build/SAMRAW.EXE
+all: build/ITPLAY.EXE build/SAMCAL.EXE build/SAMRAW.EXE build/GLIDETST.EXE
 
 build/ITPLAY.EXE: src/itplay.c src/stubs.c $(SAM) $(CORE) | build
 	$(DJGPP_CC) $(CFLAGS) -o $@ src/itplay.c src/stubs.c $(SAM) $(CORE) -lm
@@ -15,6 +15,8 @@ build/SAMCAL.EXE: src/samcal.c $(SAM) | build
 	$(DJGPP_CC) $(CFLAGS) -o $@ src/samcal.c $(SAM)
 build/SAMRAW.EXE: src/samraw.c $(SAM) | build
 	$(DJGPP_CC) $(CFLAGS) -o $@ src/samraw.c $(SAM)
+build/GLIDETST.EXE: src/glidetest.c src/le.c | build
+	$(DJGPP_CC) $(CFLAGS) -o $@ src/glidetest.c src/le.c
 build:
 	mkdir -p build
 

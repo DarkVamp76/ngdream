@@ -4,3 +4,7 @@
 *.COM
 *.elf
 build/
+*.ovl
+*.OVL
+*.dll
+*.DLL
