@@ -7,6 +7,10 @@ static int kb_i; static int kb_calls; static inline int kbhit(void){ kb_calls++;
 #define K_Escape 0x11b
 #define K_Up 0x148
 #define K_Left 0x14B
+#define K_F1 0x13b
+#define K_F8 0x142
+#define K_PageUp 0x149
+#define K_PageDown 0x151
 #define K_Right 0x14D
 #define K_Down 0x150
 #define K_PageUp 0x149

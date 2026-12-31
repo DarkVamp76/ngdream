@@ -161,6 +161,7 @@ static void release(Slot *s) {
 typedef struct { int sl; double score; int cost; } Cand;
 static int cmpcand(const void *a, const void *b) { double x = ((const Cand *)a)->score, y = ((const Cand *)b)->score; return x < y ? 1 : x > y ? -1 : 0; }
 
+static double *smp_t;                              /* per sample: when a voice last played it (for the highlight in the song view) */
 static double chpk_acc[64];       /* per channel: the loudest signal peak since the display last looked (sample data x voice gain) */
 static double smp_peak(const ITHwVoice *h) {      /* the peak of the sample in the next ~600 output frames (13.6 ms, as ngPlayer's bars), 0..1 */
     const ITSmp *m = h->smp; if (!m || !m->data || m->len < 2) return 0;
@@ -186,7 +187,7 @@ static int tick_voices(void) {
     memset(chl, 0, sizeof chl); memset(chr_, 0, sizeof chr_);
     for (int i = 0; i < NSLOT; i++) {
         itp_hw_get(pl, i, &h[i]);
-        if (h[i].active) { int ch = i < 64 ? i : (h[i].master > 0 ? h[i].master - 1 : -1); if (ch >= 0 && ch < 64) { double el, er; eff_gains(&h[i], &el, &er); chl[ch] += el; chr_[ch] += er; double pk = smp_peak(&h[i]) * (el > er ? el : er); if (pk > chpk_acc[ch]) chpk_acc[ch] = pk; } }
+        if (h[i].active) { int ch = i < 64 ? i : (h[i].master > 0 ? h[i].master - 1 : -1); if (ch >= 0 && ch < 64) { double el, er; if (smp_t) smp_t[h[i].smp - song->smp] = now(); eff_gains(&h[i], &el, &er); chl[ch] += el; chr_[ch] += er; double pk = smp_peak(&h[i]) * (el > er ? el : er); if (pk > chpk_acc[ch]) chpk_acc[ch] = pk; } }
         if (h[i].active && (h[i].gl != 0 || h[i].gr != 0) && mem[h[i].smp - song->smp].up) {
             double L = fabs(h[i].gl) > fabs(h[i].gr) ? fabs(h[i].gl) : fabs(h[i].gr);
             c[nc].sl = i; c[nc].cost = (h[i].smp->data2 ? 2 : 1) * (iscross(h[i].smp) ? 2 : 1);
@@ -299,58 +300,229 @@ static void gamma_load(void) { FILE *f = fopen("ITGAMMA.CFG", "r"); double v; if
 static void gamma_set(double v) { if (v < 0.3) v = 0.3; if (v > 3.0) v = 3.0; ggamma = v; gfx_gamma(v); FILE *f = fopen("ITGAMMA.CFG", "w"); if (f) { fprintf(f, "%.2f\n", v); fclose(f); } }
 /* a frame is drawn in slices (gfx_slice): stage 0 = backdrop, card, header; stages 1..nch = one channel each; the last stage shows the frame.
  * The tick loop calls it while it waits for the next tick, so the ticks (the music) always come first. */
+/* ================= the views of the graphics screen (F1 .. F8) ================= */
 static double gplay_t0; static const char *gname = "";
-static void draw_play_stage(int stage) {
+static int gview;                                  /* 0..7 = F1..F8 */
+static int fo_, fp_, fr_;                          /* position of the song when the current frame was started: all slices of a frame use it */
+static int pv_ch0;                                 /* pattern view: first channel shown */
+static const char *const VIEWNAME[8] = { "Channels", "Pattern", "Song", "Keys", "Scopes", "Orb", "Voxel", "Mixer" };
+static const int VIEWOK[8] = { 1, 1, 1, 1, 0, 0, 0, 0 };
+static const uint32_t FXCOL[6] = { 0x4D5980, 0xFFC247, 0x3DE0FF, 0xFF5CCC, 0xFF7359, 0x59F28C };
+
+static char ch_note[64][4]; static double ch_note_t[64]; static char ch_fx[64][28]; static uint8_t ch_fxcls[64]; static double ch_fx_t[64];
+static int cu_o = -1, cu_p = -1, cu_r = -1;
+static const char NOTE_NAMES[12][3] = { "C-", "C#", "D-", "D#", "E-", "F-", "F#", "G-", "G#", "A-", "A#", "B-" };
+static void cell_note(const ITCell *c, char *o) {
+    o[0] = 0; if (!(c->has & IT_HAS_NOTE)) return;
+    if (c->note < 120) { o[0] = NOTE_NAMES[c->note % 12][0]; o[1] = NOTE_NAMES[c->note % 12][1]; o[2] = (char)('0' + c->note / 12); o[3] = 0; }
+    else strcpy(o, c->note == 255 ? "===" : c->note == 254 ? "^^^" : "~~~");
+}
+static int fx_class(const ITCell *c) {
+    switch ('A' + c->cmd - 1) {
+    case 'A': case 'B': case 'C': case 'T': return 4;
+    case 'D': case 'K': case 'L': case 'M': case 'N': case 'R': case 'V': case 'W': case 'I': return 1;
+    case 'E': case 'F': case 'G': case 'H': case 'J': case 'U': return 2;
+    case 'P': case 'X': case 'Y': return 3;
+    case 'S': return ((c->par >> 4) == 8 || (c->par >> 4) == 9) ? 3 : ((c->par >> 4) == 0xB || (c->par >> 4) == 0xE) ? 4 : 5;
+    }
+    return 5;
+}
+static const char *fx_name(const ITCell *c, int *cls) {     /* plain text of the effect of a cell (effect column first, then the volume column), NULL = none */
+    if ((c->has & IT_HAS_CMD) && c->cmd >= 1 && c->cmd <= 26) {
+        *cls = fx_class(c);
+        switch ('A' + c->cmd - 1) {
+        case 'A': return "Set Speed";      case 'B': return "Pos Jump";      case 'C': return "Pattern Break";
+        case 'D': return "Vol Slide";      case 'E': return "Porta Down";    case 'F': return "Porta Up";
+        case 'G': return "Tone Porta";     case 'H': return "Vibrato";       case 'I': return "Tremor";
+        case 'J': return "Arpeggio";       case 'K': return "Vib+VolSlide";  case 'L': return "TPorta+VolSlide";
+        case 'M': return "Chan Volume";    case 'N': return "ChanVol Slide"; case 'O': return "Sample Offset";
+        case 'P': return "Pan Slide";      case 'Q': return "Retrigger";     case 'R': return "Tremolo";
+        case 'T': return "Set Tempo";      case 'U': return "Fine Vibrato";  case 'V': return "Global Vol";
+        case 'W': return "GVol Slide";     case 'X': return "Set Pan";       case 'Y': return "Panbrello";
+        case 'Z': return "Filter";
+        case 'S': { static const char *const S[16] = { "Filter", "Glissando", "Finetune", "Vib Waveform", "Trem Waveform", "Panb Waveform", "Fine Pat Delay", "Inst Control",
+                                                      "Set Pan", "Sound Control", "High Offset", "Pattern Loop", "Note Cut", "Note Delay", "Pattern Delay", "Funk Repeat" }; return S[c->par >> 4]; }
+        }
+        return "Effect";
+    }
+    if (c->has & IT_HAS_VOL) {
+        int v = c->vol;
+        if (v >= 65 && v <= 84) { *cls = 1; return "VolCol Fine Slide"; } if (v >= 85 && v <= 104) { *cls = 1; return "VolCol Slide"; }
+        if (v >= 105 && v <= 124) { *cls = 2; return "VolCol Porta"; } if (v >= 128 && v <= 192) { *cls = 3; return "VolCol Set Pan"; }
+        if (v >= 193 && v <= 202) { *cls = 2; return "VolCol Tone Porta"; } if (v >= 203 && v <= 212) { *cls = 2; return "VolCol Vibrato"; }
+    }
+    return NULL;
+}
+static void cell_fx3(const ITCell *c, char *o) {        /* "A0F", or the volume column ("v64", "a03", "p32"), or empty */
+    static const char H[] = "0123456789ABCDEF"; o[0] = 0;
+    if ((c->has & IT_HAS_CMD) && c->cmd >= 1 && c->cmd <= 26) { o[0] = (char)('A' + c->cmd - 1); o[1] = H[c->par >> 4]; o[2] = H[c->par & 15]; o[3] = 0; return; }
+    if (c->has & IT_HAS_VOL) {
+        int v = c->vol; char L = 0, a = 0;
+        if (v <= 64) { o[0] = 'v'; o[1] = (char)('0' + v / 10); o[2] = (char)('0' + v % 10); o[3] = 0; return; }
+        if (v <= 74) { L = 'a'; a = (char)(v - 65); } else if (v <= 84) { L = 'b'; a = (char)(v - 75); } else if (v <= 94) { L = 'c'; a = (char)(v - 85); } else if (v <= 104) { L = 'd'; a = (char)(v - 95); }
+        else if (v <= 114) { L = 'e'; a = (char)(v - 105); } else if (v <= 124) { L = 'f'; a = (char)(v - 115); } else if (v >= 128 && v <= 192) { L = 'p'; a = (char)(v - 128); }
+        else if (v >= 193 && v <= 202) { L = 'g'; a = (char)(v - 193); } else if (v >= 203 && v <= 212) { L = 'h'; a = (char)(v - 203); }
+        if (L) { o[0] = L; o[1] = L == 'p' ? (char)('0' + a / 10) : '0'; o[2] = L == 'p' ? (char)('0' + a % 10) : (char)('0' + a); o[3] = 0; }
+    }
+}
+static void cells_update(void) {            /* the notes and effects of the row that just started (for the channel view) */
     int o, p, r; itp_pos(pl, &o, &p, &r);
-    int nch = song->nch > 0 ? (song->nch > 64 ? 64 : song->nch) : 1;
-    int cols = nch <= 25 ? 1 : nch <= 50 ? 2 : 3, rows = (nch + cols - 1) / cols;        /* rows stay readable: 25 per column at most */
-    int top = 98, rowh = (462 - top - 8) / rows; if (rowh > 18) rowh = 18;
-    double ns = rowh >= 14 ? 0.75 : rowh >= 12 ? 0.625 : 0;              /* scale of the channel numbers, 0 = none */
+    if (o == cu_o && p == cu_p && r == cu_r) return;
+    cu_o = o; cu_p = p; cu_r = r;
+    if (p < 0 || p >= song->npat || !song->pat[p]) return;
+    const ITCell *row = &song->pat[p][(size_t)r * 64]; double t = now();
+    int nch = song->nch > 64 ? 64 : song->nch;
+    for (int ch = 0; ch < nch; ch++) {
+        const ITCell *c = &row[ch];
+        if (c->has & IT_HAS_NOTE) { cell_note(c, ch_note[ch]); ch_note_t[ch] = t; }
+        int cls = 0; const char *nm = fx_name(c, &cls);
+        if (nm) { snprintf(ch_fx[ch], sizeof ch_fx[ch], "%s", nm); ch_fxcls[ch] = (uint8_t)cls; ch_fx_t[ch] = t; }
+    }
+}
+
+#define V_TOP 98            /* the views start here and end at V_BOT */
+#define V_BOT 442
+#define PV_R 20             /* rows of the pattern view */
+#define PV_N 6              /* channels of the pattern view */
+#define SV_R 22             /* sample rows of the song view (two columns) */
+static int view_nch(void) { return song->nch > 0 ? (song->nch > 64 ? 64 : song->nch) : 1; }
+static int view_stages(void) {
+    switch (gview) {
+    case 0: return view_nch();
+    case 1: return 1 + PV_R;
+    case 2: return 1 + SV_R;
+    default: return 1;
+    }
+}
+static void view_channels(int stage) {
+    int nch = view_nch(), ch = stage - 1;
+    int cols = nch <= 25 ? 1 : nch <= 50 ? 2 : 3, rows = (nch + cols - 1) / cols;
+    int rowh = (V_BOT - V_TOP - 4) / rows; if (rowh > 18) rowh = 18;
+    double ns = rowh >= 14 ? 0.75 : rowh >= 12 ? 0.625 : 0;
     int numw = ns > 0 ? (int)(16 * ns) + 8 : 0;
-    int colw = 592 / cols, panw = cols == 3 ? 36 : 56, barw = colw - panw - (cols == 3 ? 14 : 20) - numw, rad = rowh >= 14 ? 3 : 2;
+    int colw = 592 / cols, panw = cols == 3 ? 36 : 56, notew = cols == 3 ? 0 : 32, fxw = cols == 1 ? 150 : 0;
+    int barw = colw - panw - (cols == 3 ? 14 : 20) - numw - notew - fxw, rad = rowh >= 14 ? 3 : 2;
+    if (cols == 1 && barw > 300) { fxw += barw - 300; barw = 300; }
+    int cx = 24 + (ch / rows) * colw, cy = V_TOP + (ch % rows) * rowh, bh = rowh - 4; if (bh < 4) bh = 4;
+    double f = level_step(ch);
+    uint32_t lc = PAL_VC[ch % 3], l2 = f > 0.9 ? PAL_WARN : f > 0.72 ? PAL_VC[2] : lc;
+    double tn = now();
+    if (ns > 0) { char nb[8]; snprintf(nb, sizeof nb, "%02d", ch + 1); gfx_text(cx, cy + (rowh - (int)(16 * ns)) / 2 - 1, ns, 0x4D5980, 255, nb); }
+    cx += numw;
+    gfx_rrect(cx, cy, barw, bh, rad, PAL_FAINT, 41, PAL_FAINT, 41);
+    int lw = (int)(barw * f);
+    if (lw > 2 * rad) {
+        gfx_rrect(cx, cy, lw, bh, rad, mixc(l2, 0xFFFFFF, 0.12), 217, l2, 217);
+        gfx_grad(cx + 1, cy + 1, lw - 2, bh / 2, 0xFFFFFF, 71, 0xFFFFFF, 0);          /* gloss */
+    }
+    if (f >= gpk[ch]) { gpk[ch] = f; gpkhold[ch] = 0.5; } else if (gpkhold[ch] > 0) gpkhold[ch] -= gdt * 0.04; else { gpk[ch] -= 0.6 * gdt * 0.04; if (gpk[ch] < f) gpk[ch] = f; }
+    if (gpk[ch] > 0.03) gfx_rect_a(cx + (int)(barw * gpk[ch]) - 1, cy, 2, bh, mixc(lc, 0xFFFFFF, 0.5), 230);
+    int nx = cx + barw + 8, ty = cy + (rowh - 16) / 2 - 1;
+    if (notew && ch_note[ch][0]) { double age = tn - ch_note_t[ch]; gfx_text(nx, ty, 1.0, age < 0.25 ? 0xEBF0FF : 0x8594BD, age < 0.25 ? 255 : 190, ch_note[ch]); }
+    if (fxw && ch_fx[ch][0]) {
+        double age = tn - ch_fx_t[ch], fa = age < 0.5 ? 1.0 : 1.0 - (age - 0.5) / 0.8;
+        if (fa > 0.02) { char fb[28]; snprintf(fb, sizeof fb, "%.*s", fxw / 8, ch_fx[ch]); gfx_text(nx + notew + 4, ty, 1.0, FXCOL[ch_fxcls[ch] < 6 ? ch_fxcls[ch] : 5], (int)(fa * 255), fb); }
+    }
+    int px = cx + barw + notew + fxw + 10;
+    gfx_rect_a(px, cy + bh / 2, panw, 1, PAL_FAINT, 120); gfx_rect_a(px + panw / 2 - 1, cy + bh / 2 - 1, 2, 3, PAL_FAINT, 230);
+    if (panlive[ch]) {
+        int m = (int)(panpos[ch] * (panw - 6) + 0.5); double act = 0.35 + 0.65 * f;
+        if (f > 0.04) gfx_glow(px + m + 3, cy + bh / 2, 11, lc, (int)(act * 200));
+        gfx_rrect(px + m, cy + bh / 2 - 3, 6, 7, 3, mixc(lc, 0xFFFFFF, 0.3), (int)(act * 255), mixc(lc, 0xFFFFFF, 0.3), (int)(act * 255));
+    }
+}
+static void view_pattern(int stage) {
+    int o = fo_, p = fp_, r = fr_, nch = view_nch(); (void)o;
+    int valid = p >= 0 && p < song->npat, nrows = valid && song->pat[p] ? song->rows[p] : 64;
+    int ch0 = pv_ch0; if (ch0 >= nch) ch0 = ((nch - 1) / PV_N) * PV_N; if (ch0 < 0) ch0 = 0; pv_ch0 = ch0;
+    const int y0 = V_TOP + 20, rh = 16;
+    if (stage == 1) {
+        char b[16]; gfx_text(24, V_TOP, 0.75, 0x4D5980, 255, "ROW");
+        for (int k = 0; k < PV_N && ch0 + k < nch; k++) { snprintf(b, sizeof b, "CH %02d", ch0 + k + 1); gfx_text(24 + 40 + k * 88, V_TOP, 0.75, PAL_VC[(ch0 + k) % 3], 255, b); }
+        if (nch > PV_N) { snprintf(b, sizeof b, "%d/%d", ch0 / PV_N + 1, (nch + PV_N - 1) / PV_N); gfx_text(616 - gfx_text_w(0.75, b), V_TOP, 0.75, 0x4D5980, 255, b); }
+        return;
+    }
+    int k = stage - 2, row = r - PV_R / 2 + k, y = y0 + k * rh;
+    if (row < 0 || row >= nrows) return;
+    if (row == r) gfx_rrect(20, y - 1, 600, rh, 3, 0x3DE0FF, 38, 0x3DE0FF, 38);
+    char b[16]; snprintf(b, sizeof b, "%03d", row); gfx_text(24, y, 1.0, row == r ? 0xEBF0FF : (row % 4 == 0 ? 0x8594BD : 0x4D5980), 255, b);
+    if (!valid || !song->pat[p]) return;
+    for (int c = 0; c < PV_N && ch0 + c < nch; c++) {
+        const ITCell *cell = &song->pat[p][(size_t)row * 64 + ch0 + c]; int x = 24 + 40 + c * 88;
+        char nb[4], fb[4]; cell_note(cell, nb); cell_fx3(cell, fb);
+        if (nb[0]) gfx_text(x, y, 1.0, row == r ? 0xFFFFFF : 0xDCE2F5, 255, nb);
+        if (cell->has & IT_HAS_INST) { char ib[4]; snprintf(ib, sizeof ib, "%02d", cell->inst % 100); gfx_text(x + 32, y, 1.0, 0x8594BD, 255, ib); }
+        if (fb[0]) { int cls = (cell->has & IT_HAS_CMD) ? fx_class(cell) : 1; gfx_text(x + 56 + 0, y, 1.0, FXCOL[cls < 6 ? cls : 5], 255, fb); }
+    }
+}
+static void view_song(int stage) {
+    char b[160];
+    if (stage == 1) {
+        snprintf(b, sizeof b, "%.26s", song->title[0] ? song->title : gname); gfx_text(24, V_TOP, 1.0, 0xEBF0FF, 255, b);
+        snprintf(b, sizeof b, "Orders %d   Patterns %d   Channels %d   Samples %d   Instruments %d", song->nord, song->npat, song->nch, song->nsmp, song->ninst);
+        gfx_text(24, V_TOP + 20, 1.0, 0x8594BD, 255, b);
+        snprintf(b, sizeof b, "Speed %d   Tempo %d   %s   %s   %s%s", song->speed, song->tempo, song->flags & 1 ? "Stereo" : "Mono", song->flags & 8 ? "Linear slides" : "Amiga slides",
+                 song->flags & 4 ? "Instruments" : "Samples", song->flags & 16 ? "   Old effects" : "");
+        gfx_text(24, V_TOP + 40, 1.0, 0x8594BD, 255, b);
+        gfx_text(24, V_TOP + 66, 0.75, 0x4D5980, 255, "SAMPLES");
+        return;
+    }
+    int i = stage - 2, y = V_TOP + 84 + i * 12; double tn = now();
+    for (int col = 0; col < 2; col++) {
+        int n = 1 + i + col * SV_R; if (n > song->nsmp) break;
+        int act = smp_t && tn - smp_t[n] < 0.3;
+        snprintf(b, sizeof b, "%02d %.24s", n, song->smp[n].name);
+        gfx_text(24 + col * 300, y, 0.75, act ? 0x3DE0FF : 0x8594BD, act ? 255 : 210, b);
+    }
+    if (i == SV_R - 1 && song->nsmp > 2 * SV_R) { snprintf(b, sizeof b, "+ %d more", song->nsmp - 2 * SV_R); gfx_text(616 - gfx_text_w(0.75, b), y, 0.75, 0x4D5980, 255, b); }
+}
+static void view_keys(void) {
+    static const char *const K[][2] = { { "F1 .. F8", "switch the view" }, { "Left / Right", "previous / next order" }, { "PgUp / PgDn", "pattern view: other channels" }, { "+ / -", "gain" },
+                                       { "g / G", "gamma darker / lighter" }, { "ESC", "stop and back to the file list" } };
+    for (unsigned i = 0; i < sizeof K / sizeof *K; i++) { gfx_text(24, V_TOP + (int)i * 20, 1.0, 0xDCE2F5, 255, K[i][0]); gfx_text(24 + 16 * 8, V_TOP + (int)i * 20, 1.0, 0x8594BD, 255, K[i][1]); }
+    gfx_text(24, V_TOP + 150, 1.0, 0x4D5980, 255, "Levels follow the waveform of the samples (peak of the next 13 ms);");
+    gfx_text(24, V_TOP + 170, 1.0, 0x4D5980, 255, "the notes and effects come from the pattern of the song.");
+}
+static void view_soon(void) {
+    char b[80]; snprintf(b, sizeof b, "%s - not built yet", VIEWNAME[gview]);
+    gfx_text(24, V_TOP + 30, 1.5, 0x8594BD, 255, b);
+    gfx_text(24, V_TOP + 70, 1.0, 0x4D5980, 255, "A 3D view for the next version (3dfx).");
+}
+
+static void draw_play_stage(int stage) {
+    int o, p, r;
+    if (stage == 0) { itp_pos(pl, &fo_, &fp_, &fr_); }
+    o = fo_; p = fp_; r = fr_;
     if (stage == 0) {
         char b[160];
         gfx_grad(0, 0, GFX_W, GFX_H, PAL_BG0, 255, PAL_BG1, 255);        /* covers the whole screen: no clear needed */
         gcard(10, 8, 620, 464, 12);
-        /* title, time */
-        const char *ti = song->title[0] ? song->title : gname; int tmax = 38; snprintf(b, sizeof b, "%.*s", tmax, ti);
+        const char *ti = song->title[0] ? song->title : gname; snprintf(b, sizeof b, "%.38s", ti);
         gfx_text(24, 16, 1.5, 0xEBF0FF, 255, b);
         int el = (int)(now() - gplay_t0); snprintf(b, sizeof b, "%d:%02d", el / 60, el % 60);
         gfx_text(616 - gfx_text_w(1.5, b), 16, 1.5, 0x8594BD, 255, b);
-        /* info line */
         snprintf(b, sizeof b, "Order %d/%d   Pattern %d   Row %d   Tempo %d", o, song->nord, p, r, itp_hw_tempo(pl));
         gfx_text(24, 46, 1.0, 0x8594BD, 255, b);
         snprintf(b, sizeof b, "Voices %d/%d   Gain %.2f", used_now, nvoice, gain);
         gfx_text(616 - gfx_text_w(1.0, b), 46, 1.0, PAL_VC[0], 230, b);
-        /* position in the song */
         gfx_rrect(24, 70, 592, 6, 3, PAL_FAINT, 41, PAL_FAINT, 41);
         int pw = song->nord > 0 ? (int)(592.0 * (o + 1) / song->nord) : 0;
         if (pw > 4) { gfx_rrect(24, 70, pw, 6, 3, PAL_VC[0], 230, PAL_VC[1], 230); gfx_glow(24 + pw, 73, 14, PAL_VC[1], 200); }
-        gfx_text(24, 82, 0.75, 0x4D5980, 255, "CHANNELS");
-    } else if (stage <= nch) {
-        int ch = stage - 1;
-        int cx = 24 + (ch / rows) * colw, cy = top + (ch % rows) * rowh, bh = rowh - 4; if (bh < 4) bh = 4;
-        double f = level_step(ch);
-        uint32_t lc = PAL_VC[ch % 3], l2 = f > 0.9 ? PAL_WARN : f > 0.72 ? PAL_VC[2] : lc;
-        if (ns > 0) { char nb[8]; snprintf(nb, sizeof nb, "%02d", ch + 1); gfx_text(cx, cy + (rowh - (int)(16 * ns)) / 2 - 1, ns, 0x4D5980, 255, nb); }
-        cx += numw;
-        gfx_rrect(cx, cy, barw, bh, rad, PAL_FAINT, 41, PAL_FAINT, 41);
-        int lw = (int)(barw * f);
-        if (lw > 2 * rad) {
-            gfx_rrect(cx, cy, lw, bh, rad, mixc(l2, 0xFFFFFF, 0.12), 217, l2, 217);
-            gfx_grad(cx + 1, cy + 1, lw - 2, bh / 2, 0xFFFFFF, 71, 0xFFFFFF, 0);          /* gloss */
+        gfx_text(24, 82, 0.75, 0x4D5980, 255, gview == 0 ? "CHANNELS" : gview == 1 ? "PATTERN" : gview == 2 ? "SONG" : gview == 3 ? "KEYS" : VIEWNAME[gview]);
+        /* the view bar at the bottom */
+        int x = 24;
+        for (int v = 0; v < 8; v++) {
+            snprintf(b, sizeof b, "F%d %s", v + 1, VIEWNAME[v]); int w = gfx_text_w(0.75, b);
+            if (v == gview) gfx_rrect(x - 5, 448, w + 10, 16, 4, 0x3DE0FF, 46, 0x3DE0FF, 46);
+            gfx_text(x, 451, 0.75, v == gview ? 0xEBF0FF : VIEWOK[v] ? 0x8594BD : 0x3A4566, 255, b);
+            x += w + 14;
         }
-        if (f >= gpk[ch]) { gpk[ch] = f; gpkhold[ch] = 0.5; } else if (gpkhold[ch] > 0) gpkhold[ch] -= gdt * 0.04; else { gpk[ch] -= 0.6 * gdt * 0.04; if (gpk[ch] < f) gpk[ch] = f; }
-        if (gpk[ch] > 0.03) gfx_rect_a(cx + (int)(barw * gpk[ch]) - 1, cy, 2, bh, mixc(lc, 0xFFFFFF, 0.5), 230);
-        int px = cx + barw + 10;
-        gfx_rect_a(px, cy + bh / 2, panw, 1, PAL_FAINT, 120); gfx_rect_a(px + panw / 2 - 1, cy + bh / 2 - 1, 2, 3, PAL_FAINT, 230);
-        if (panlive[ch]) {
-            int m = (int)(panpos[ch] * (panw - 6) + 0.5); double act = 0.35 + 0.65 * f;
-            if (f > 0.04) gfx_glow(px + m + 3, cy + bh / 2, 11, lc, (int)(act * 200));
-            gfx_rrect(px + m, cy + bh / 2 - 3, 6, 7, 3, mixc(lc, 0xFFFFFF, 0.3), (int)(act * 255), mixc(lc, 0xFFFFFF, 0.3), (int)(act * 255));
-        }
-    } else gfx_end();
+        return;
+    }
+    if (stage > view_stages()) { gfx_end(); return; }
+    switch (gview) { case 0: view_channels(stage); break; case 1: view_pattern(stage); break; case 2: view_song(stage); break; case 3: view_keys(); break; default: view_soon(); break; }
 }
+
 /* a log line per second in ITLOG.TXT: what the tick loop and the drawing cost */
 static long lg_pend;
 static double lg_tick, lg_tickmax, lg_slice, lg_s0, lg_ch, lg_wait, lg_framewall, lg_framemax; static long lg_ticks, lg_s0n, lg_chn, lg_frames, lg_late; static double lg_latemax, lg_last;
@@ -370,7 +542,7 @@ static double gframe0, gdraw_total; static long gframes, glate; static double gl
 static void gfx_slice(double deadline) {                /* draws until the deadline (or the end of the frame) */
     double w = now();
     if (gst < 0) { if (w - gframe0 < 0.012) return; if (gfx_pending() > 0) { lg_pend++; return; } gdt = (w - gframe0) / 0.04; if (gdt > 8) gdt = 8; gframe0 = w; gst = 0; }
-    int nch = song->nch > 0 ? (song->nch > 64 ? 64 : song->nch) : 1;
+    int nch = view_stages();
     while (gst >= 0 && now() < deadline) {
         double a = now();
         draw_play_stage(gst);
@@ -465,17 +637,17 @@ static int play_song(const char *path, const char *name) {      /* 0 = ok, 1 = c
     }
     { FILE *lf = fopen("ITLOG.TXT", "a"); if (lf) { fprintf(lf, "---- %s  %d channels, %d orders, voices %d, %s\n", name, song->nch, song->nord, nvoice, gmode ? "3dfx graphics" : "text screen"); fclose(lf); } }
     lg_tick = lg_tickmax = lg_slice = lg_s0 = lg_ch = lg_wait = lg_framewall = lg_framemax = 0; lg_ticks = lg_s0n = lg_chn = lg_frames = lg_late = 0; lg_latemax = 0; lg_last = now();
-    gname = name; gplay_t0 = now();
+    gname = name; gplay_t0 = now(); gview = 0; pv_ch0 = 0; cu_o = cu_p = cu_r = -1; memset(ch_note, 0, sizeof ch_note); memset(ch_fx, 0, sizeof ch_fx); free(smp_t); smp_t = calloc(song->nsmp + 2, sizeof *smp_t);
     double t = now(), t0 = t, lastshow = 0; long ticks = 0; int ended = 0;
     while (1) {
-        if (kbhit()) { int k = getkey(); if (k == K_Escape) break; if (k == K_Right) itp_hw_seek(pl, 1); if (k == K_Left) itp_hw_seek(pl, -1); if (gmode && k == 'g') gamma_set(ggamma - 0.1); if (gmode && k == 'G') gamma_set(ggamma + 0.1); if (k == '+' || k == '=') gain *= 1.12; if (k == '-') gain /= 1.12; if (gain > 3) gain = 3; if (gain < 0.05) gain = 0.05; }
+        if (kbhit()) { int k = getkey(); if (k == K_Escape) break; if (k == K_Right) itp_hw_seek(pl, 1); if (k == K_Left) itp_hw_seek(pl, -1); if (gmode && k >= K_F1 && k <= K_F8) { gview = k - K_F1; gst = -1; } if (gmode && k == K_PageDown) pv_ch0 += PV_N; if (gmode && k == K_PageUp) pv_ch0 -= PV_N; if (gmode && k == 'g') gamma_set(ggamma - 0.1); if (gmode && k == 'G') gamma_set(ggamma + 0.1); if (k == '+' || k == '=') gain *= 1.12; if (k == '-') gain /= 1.12; if (gain > 3) gain = 3; if (gain < 0.05) gain = 0.05; }
         double tk0 = now();
         if (!itp_hw_tick(pl)) { ended = 1; break; }
         if (tick_voices()) break;
         int tempo = itp_hw_tempo(pl); int tl = RATE * 5 / (tempo * 2);
         itp_hw_advance(pl, tl);
         record_exp();
-        ticks++;
+        ticks++; if (gmode) cells_update();
 #ifdef MAXTICKS
         if (ticks >= MAXTICKS) break;
 #endif
