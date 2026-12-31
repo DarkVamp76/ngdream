@@ -297,6 +297,15 @@ static int play_song(const char *path, const char *name) {      /* 0 = ok, 1 = c
     status("loading ...");
     int err = 0; song = it_load(buf, n, &err); free(buf);
     if (!song) { message("not an Impulse Tracker module (or out of memory)"); return 0; }
+    for (int i = 1; i <= song->nsmp; i++) {        /* stereo samples are mixed down to mono: one card voice instead of two */
+        ITSmp *m = &song->smp[i];
+        if (!m->data || !m->data2) continue;
+        for (uint32_t k = 0; k < m->len; k++) {
+            if (m->is16) ((int16_t *)m->data)[k] = (int16_t)(((int)((int16_t *)m->data)[k] + ((int16_t *)m->data2)[k]) / 2);
+            else ((int8_t *)m->data)[k] = (int8_t)(((int)((int8_t *)m->data)[k] + ((int8_t *)m->data2)[k]) / 2);
+        }
+        free(m->data2); m->data2 = NULL;
+    }
     status("uploading the samples to the card ...");
     uint32_t words;
     if (upload(&words)) { message("upload to the card failed (card memory full?)"); it_free(song); song = NULL; return 1; }
