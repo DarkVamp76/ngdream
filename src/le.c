@@ -7,6 +7,8 @@
 #include <malloc.h>
 #include "le.h"
 
+static uintptr_t lin_add;     /* added to every address of the module: 0 = DJGPP data offsets, DS base = linear addresses (module runs in flat segments) */
+void le_use_linear(uint32_t ds_base) { lin_add = ds_base; }
 typedef struct { uint32_t vsize, base, flags, pmi, npages; uint8_t *mem; } Obj;
 typedef struct { char name[64]; int ord; } Name;
 struct LEMod {
@@ -69,13 +71,13 @@ LEMod *le_load(const char *path, char *err, int errsz) {
                 if ((src & 15) != 2) { if (tf & 0x10) { toff = u32(r); r += 4; } else { toff = u16(r); r += 2; } }
                 uint32_t add = 0; if (tf & 4) { if (tf & 0x20) { add = u32(r); r += 4; } else { add = u16(r); r += 2; } }
                 if (tobj < 1 || tobj > (int)nobj) FAIL("fixup target object %d", tobj);
-                uintptr_t target = (uintptr_t)m->obj[tobj - 1].mem + toff + add;
+                uintptr_t target = (uintptr_t)m->obj[tobj - 1].mem + lin_add + toff + add;
                 int cnt = listn ? listn : 1;
                 for (int c = 0; c < cnt; c++) {
                     int16_t s = listn ? (int16_t)u16(r + 2 * c) : so;
                     uint8_t *dst = ob->mem + k * pagesz + s;
                     if ((src & 15) == 7) { uint32_t v = (uint32_t)target; memcpy(dst, &v, 4); }
-                    else if ((src & 15) == 8) { uint32_t v = (uint32_t)(target - ((uintptr_t)dst + 4)); memcpy(dst, &v, 4); }
+                    else if ((src & 15) == 8) { uint32_t v = (uint32_t)(target - ((uintptr_t)dst + lin_add + 4)); memcpy(dst, &v, 4); }
                     else { fixbad++; if (fixbad < 5) fprintf(stderr, "le: fixup source type %d not handled (obj %u page %u)\n", src & 15, i + 1, k); }
                 }
                 if (listn) r += 2 * listn;
@@ -109,6 +111,7 @@ void *le_export_ord(LEMod *m, int o) {
     if (o < 1 || o > m->nent || !m->ent[o - 1].obj) return NULL;
     return m->obj[m->ent[o - 1].obj - 1].mem + m->ent[o - 1].off;
 }
+uint32_t le_export_lin(LEMod *m, const char *name) { void *p = le_export(m, name); return p ? (uint32_t)((uintptr_t)p + lin_add) : 0; }
 void *le_export(LEMod *m, const char *name) {
     for (int i = 0; i < m->nnames; i++) if (!strcasecmp(m->names[i].name, name)) return le_export_ord(m, m->names[i].ord);
     return NULL;
@@ -116,3 +119,5 @@ void *le_export(LEMod *m, const char *name) {
 int le_nexports(LEMod *m) { return m->nnames; }
 const char *le_export_name(LEMod *m, int i) { return m->names[i].name; }
 int le_export_ordinal(LEMod *m, int i) { return m->names[i].ord; }
+
+int le_obj_info(LEMod *m, int i, uint32_t *lin, uint32_t *size) { if (i < 0 || i >= m->nobj) return -1; *lin = (uint32_t)((uintptr_t)m->obj[i].mem + lin_add); *size = m->obj[i].vsize; return 0; }
