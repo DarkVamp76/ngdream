@@ -25,6 +25,9 @@ build/GFXDEMO.EXE: src/gfxdemo.c src/gfx.h $(GFX) | build
 	$(DJGPP_CC) $(CFLAGS) -o $@ src/gfxdemo.c $(GFX) -lm
 build/PORTSCAN.EXE: src/portscan.c | build
 	$(DJGPP_CC) $(CFLAGS) -o $@ src/portscan.c
+# display test in DOSBox: a card that does nothing (run with port 0)
+build/ITPNULL.EXE: src/itplay.c src/stubs.c src/samnull.c src/gfx.h $(CORE) $(GFX) | build
+	$(DJGPP_CC) $(CFLAGS) -o $@ src/itplay.c src/stubs.c src/samnull.c $(CORE) $(GFX) -lm
 build:
 	mkdir -p build
 

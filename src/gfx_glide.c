@@ -6,6 +6,8 @@
 #include "le.h"
 #include <math.h>
 #include <time.h>
+#include <dpmi.h>
+#include <sys/movedata.h>
 #include "flat.h"
 
 static int blend_mode;
@@ -22,6 +24,32 @@ void gfx_set_exe(const char *argv0) {      /* keeps the folder part, with its tr
     exedir[0] = 0; if (!argv0) return;
     const char *a = strrchr(argv0, '\\'), *b = strrchr(argv0, '/'); if (b > a) a = b;
     if (a && (size_t)(a - argv0) + 2 < sizeof exedir) { memcpy(exedir, argv0, a - argv0 + 1); exedir[a - argv0 + 1] = 0; }
+}
+
+/* ---- texture: 256x256 alpha, the VGA ROM font 8x16 (characters 0..255, 32 per row, rows 0..127) and a soft round spot (64x64 at 0,128) ---- */
+static uint8_t atlas[256 * 256];
+typedef struct { int smallLod, largeLod, aspect, format; uint32_t data; } TexInfo;     /* GrTexInfo of Glide 2 */
+static TexInfo tinfo; static int tex_ok;
+static void tex_init(void) {
+    __dpmi_regs r; memset(&r, 0, sizeof r); r.x.ax = 0x1130; r.h.bh = 6; __dpmi_int(0x10, &r);        /* pointer to the ROM 8x16 font */
+    static uint8_t rom[4096]; dosmemget((unsigned)r.x.es * 16 + r.x.bp, sizeof rom, rom);
+    int any = 0; for (int i = 0; i < 4096; i++) any |= rom[i];
+    if (!any) return;
+    for (int c = 0; c < 256; c++) for (int y = 0; y < 16; y++) for (int x = 0; x < 8; x++)
+        atlas[(c / 32 * 16 + y) * 256 + (c % 32) * 8 + x] = (rom[c * 16 + y] >> (7 - x)) & 1 ? 255 : 0;
+    for (int y = 0; y < 64; y++) for (int x = 0; x < 64; x++) {
+        double d = sqrt((x - 31.5) * (x - 31.5) + (y - 31.5) * (y - 31.5)) / 32.0, v = d >= 1 ? 0 : (1 - d) * (1 - d);
+        atlas[(128 + y) * 256 + x] = (uint8_t)(v * 255 + 0.5);
+    }
+    tinfo.smallLod = 0; tinfo.largeLod = 0; tinfo.aspect = 3; tinfo.format = 2; tinfo.data = flat_lin(atlas);       /* LOD 256, 1:1, ALPHA_8 */
+    uint32_t addr = CALL("_GRTEXMINADDRESS@4", 0);
+    CALL("_GRTEXDOWNLOADMIPMAP@16", 0, addr, 3, flat_lin(&tinfo));
+    CALL("_GRTEXSOURCE@16", 0, addr, 3, flat_lin(&tinfo));
+    CALL("_GRTEXMIPMAPMODE@12", 0, 0, 0);
+    CALL("_GRTEXFILTERMODE@12", 0, 1, 1);                                  /* bilinear */
+    CALL("_GRTEXCLAMPMODE@12", 0, 1, 1);
+    CALL("_GRTEXCOMBINE@28", 0, 1, 0, 1, 0, 0, 0);                         /* the texture unit hands on its own texel */
+    tex_ok = 1;
 }
 
 const char *gfx_error(void) { return errbuf; }
@@ -52,6 +80,7 @@ int gfx_open(const char *ovl) {
     CALL("_GRALPHACOMBINE@20", 1, 0, 0, 2, 0);
     CALL("_GRALPHABLENDFUNCTION@16", 1, 5, 0, 0); blend_mode = 0;          /* normal alpha blending */
     CALL("_GRDEPTHBUFFERMODE@4", 0);
+    tex_init();
     is_open = 1; return 0;
 }
 
@@ -146,9 +175,34 @@ void gfx_rrect(int x, int y, int w, int h, int r, uint32_t ct, int at, uint32_t 
     double t0 = (double)r / h, t1 = 1.0 - (double)r / h;
     gfx_grad(x, y + r, w, h - 2 * r, lerpc(ct, cb, t0), GA(t0), lerpc(ct, cb, t1), GA(t1));
 }
-void gfx_glow(int cx, int cy, int r, uint32_t rgb, int a) {     /* a few additive squares of falling strength approximate a soft blob */
+static void tquad(float x0, float y0, float x1, float y1, float s0, float t0, float s1, float t1, uint32_t rgb, int a) {     /* a quad textured with a part of the atlas (alpha only) */
+    static Vtx q[4];
+    float xs[4] = { x0, x1, x1, x0 }, ys[4] = { y0, y0, y1, y1 }, ss[4] = { s0, s1, s1, s0 }, ts[4] = { t0, t0, t1, t1 };
+    for (int i = 0; i < 4; i++) { q[i].x = xs[i]; q[i].y = ys[i]; setc(&q[i], rgb, a); q[i].oow = 1.0f; q[i].tmu[0] = ss[i]; q[i].tmu[1] = ts[i]; q[i].tmu[2] = 1.0f; }
+    CALL("_GRDRAWTRIANGLE@12", flat_lin(&q[0]), flat_lin(&q[1]), flat_lin(&q[2]));
+    CALL("_GRDRAWTRIANGLE@12", flat_lin(&q[0]), flat_lin(&q[2]), flat_lin(&q[3]));
+}
+static void tex_on(void) { CALL("_GRALPHACOMBINE@20", 3 /*SCALE_OTHER*/, 1 /*LOCAL*/, 0 /*ITERATED*/, 1 /*TEXTURE*/, 0); }
+static void tex_off(void) { CALL("_GRALPHACOMBINE@20", 1, 0, 0, 2, 0); }
+void gfx_glow(int cx, int cy, int r, uint32_t rgb, int a) {         /* a soft round spot, added to the picture */
     if (!is_open) return;
-    int old = add_flag; gfx_blend(1);
-    for (int k = 2; k >= 1; k--) { int rr = r * k / 2; gfx_rect_a(cx - rr, cy - rr, 2 * rr, 2 * rr, rgb, a / 3); }
-    gfx_blend(old); if (!old) apply_mode(0);
+    if (!tex_ok) { int old = add_flag; gfx_blend(1); gfx_rect_a(cx - r / 2, cy - r / 2, r, r, rgb, a / 3); gfx_blend(old); if (!old) apply_mode(0); return; }
+    apply_mode(1); tex_on();
+    tquad((float)(cx - r), (float)(cy - r), (float)(cx + r), (float)(cy + r), 0.5f, 128.5f, 63.5f, 191.5f, rgb, a);
+    tex_off(); apply_mode(add_flag ? 1 : 0);
+}
+int gfx_text_w(double scale, const char *s) { return (int)(strlen(s) * 8 * scale + 0.5); }
+int gfx_text(int x, int y, double scale, uint32_t rgb, int a, const char *s) {
+    int w = gfx_text_w(scale, s);
+    if (!is_open || !tex_ok) return w;
+    apply_mode(0); tex_on();
+    float gw = (float)(8 * scale), gh = (float)(16 * scale);
+    for (int i = 0; s[i]; i++) {
+        unsigned c = (unsigned char)s[i]; if (c == ' ') continue;
+        float s0 = (float)((c % 32) * 8), t0 = (float)((c / 32) * 16);
+        float x0 = (float)x + i * gw, y0 = (float)y;
+        tquad(x0, y0, x0 + gw, y0 + gh, s0 + 0.1f, t0 + 0.5f, s0 + 7.9f, t0 + 15.5f, rgb, a);
+    }
+    tex_off();
+    return w;
 }

@@ -161,6 +161,19 @@ static void release(Slot *s) {
 typedef struct { int sl; double score; int cost; } Cand;
 static int cmpcand(const void *a, const void *b) { double x = ((const Cand *)a)->score, y = ((const Cand *)b)->score; return x < y ? 1 : x > y ? -1 : 0; }
 
+static double chpk_acc[64];       /* per channel: the loudest signal peak since the display last looked (sample data x voice gain) */
+static double smp_peak(const ITHwVoice *h) {      /* the peak of the sample in the next ~600 output frames (13.6 ms, as ngPlayer's bars), 0..1 */
+    const ITSmp *m = h->smp; if (!m || !m->data || m->len < 2) return 0;
+    double span = h->step * 600.0; int n = span < 48 ? (int)span + 1 : 48; if (n < 2) n = 2;
+    double best = 0;
+    for (int k = 0; k < n; k++) {
+        double idx = h->pos + span * k / (n - 1);
+        if (idx >= (double)m->len) { if (!h->loop || h->le <= h->ls) break; idx = h->ls + fmod(idx - h->ls, (double)(h->le - h->ls)); }
+        double v = m->is16 ? fabs(((const int16_t *)m->data)[(uint32_t)idx] / 32768.0) : fabs(((const int8_t *)m->data)[(uint32_t)idx] / 128.0);
+        if (v > best) best = v;
+    }
+    return best;
+}
 static double chl[64], chr_[64];   /* per channel: summed left / right gain of its voices (for the display) */
 static int wanted_peak, stolen_total, stolen_all, stolen_loud, used_now, fail;
 
@@ -173,7 +186,7 @@ static int tick_voices(void) {
     memset(chl, 0, sizeof chl); memset(chr_, 0, sizeof chr_);
     for (int i = 0; i < NSLOT; i++) {
         itp_hw_get(pl, i, &h[i]);
-        if (h[i].active) { int ch = i < 64 ? i : (h[i].master > 0 ? h[i].master - 1 : -1); if (ch >= 0 && ch < 64) { double el, er; eff_gains(&h[i], &el, &er); chl[ch] += el; chr_[ch] += er; } }
+        if (h[i].active) { int ch = i < 64 ? i : (h[i].master > 0 ? h[i].master - 1 : -1); if (ch >= 0 && ch < 64) { double el, er; eff_gains(&h[i], &el, &er); chl[ch] += el; chr_[ch] += er; double pk = smp_peak(&h[i]) * (el > er ? el : er); if (pk > chpk_acc[ch]) chpk_acc[ch] = pk; } }
         if (h[i].active && (h[i].gl != 0 || h[i].gr != 0) && mem[h[i].smp - song->smp].up) {
             double L = fabs(h[i].gl) > fabs(h[i].gr) ? fabs(h[i].gl) : fabs(h[i].gr);
             c[nc].sl = i; c[nc].cost = (h[i].smp->data2 ? 2 : 1) * (iscross(h[i].smp) ? 2 : 1);
@@ -249,12 +262,15 @@ static double panpos[64];   /* 0 = left .. 1 = right, kept while a channel is si
 static int panlive[64];
 
 static double gdt = 1.0;               /* time since the last frame in units of 40 ms: the falling of the bars does not depend on the frame rate */
-static double level_step(int ch) {     /* updates lvl[ch] / panpos[ch] from the card voices, returns the bar fill 0..1 */
-    double L = chl[ch] * gain, R = chr_[ch] * gain, mx = L > R ? L : R;
-    double db = mx > 1e-6 ? 20.0 * log10(mx) : -99.0;
-    if (db > lvl[ch]) lvl[ch] = db; else { lvl[ch] -= 1.5 * gdt; if (lvl[ch] < -99) lvl[ch] = -99; if (db > lvl[ch]) lvl[ch] = db; }
-    if (L + R > 1e-6) { panpos[ch] = R / (L + R); panlive[ch] = 1; }
-    double f = (lvl[ch] + 50.0) / 44.0; return f < 0 ? 0 : f > 1 ? 1 : f;
+static double gpkhold[64], glv[64];
+static double level_step(int ch) {     /* like ngPlayer's overview: level = (peak / 0.7)^0.6, attack 70 % per 1/60 s, falls 1.8 per second; peak mark holds 0.5 s then falls 0.6 per second */
+    double dtr = gdt * 0.04;           /* seconds since the last frame */
+    double pk = chpk_acc[ch]; chpk_acc[ch] = 0;
+    double L = chl[ch], R = chr_[ch]; if (L + R > 1e-6) { panpos[ch] = R / (L + R); panlive[ch] = 1; }
+    double val = pow(pk / 0.7 > 1.0 ? 1.0 : pk / 0.7, 0.6);
+    if (val > glv[ch]) glv[ch] += (val - glv[ch]) * (1.0 - pow(0.3, dtr / 0.0167)); else { glv[ch] -= dtr * 1.8; if (glv[ch] < val) glv[ch] = val; }
+    if (glv[ch] < 0) glv[ch] = 0;
+    return glv[ch];
 }
 
 static int gfx_mode; static const char *gfx_ovl;   /* gfx_mode: 0 = automatic (GLIDE2X.OVL in the current directory or next to the program; no message if there is none), 1 = glide wanted (error shown), 2 = text only */
@@ -283,41 +299,54 @@ static void gamma_load(void) { FILE *f = fopen("ITGAMMA.CFG", "r"); double v; if
 static void gamma_set(double v) { if (v < 0.3) v = 0.3; if (v > 3.0) v = 3.0; ggamma = v; gfx_gamma(v); FILE *f = fopen("ITGAMMA.CFG", "w"); if (f) { fprintf(f, "%.2f\n", v); fclose(f); } }
 /* a frame is drawn in slices (gfx_slice): stage 0 = backdrop, card, header; stages 1..nch = one channel each; the last stage shows the frame.
  * The tick loop calls it while it waits for the next tick, so the ticks (the music) always come first. */
+static double gplay_t0; static const char *gname = "";
 static void draw_play_stage(int stage) {
     int o, p, r; itp_pos(pl, &o, &p, &r);
     int nch = song->nch > 0 ? (song->nch > 64 ? 64 : song->nch) : 1;
-    int cols = nch > 32 ? 2 : 1, rows = (nch + cols - 1) / cols;
-    int top = 50, rowh = (462 - top - 10) / rows; if (rowh > 18) rowh = 18;
-    int colw = 592 / cols, panw = 56, barw = colw - panw - 20, rad = rowh >= 14 ? 3 : 2;
+    int cols = nch <= 25 ? 1 : nch <= 50 ? 2 : 3, rows = (nch + cols - 1) / cols;        /* rows stay readable: 25 per column at most */
+    int top = 98, rowh = (462 - top - 8) / rows; if (rowh > 18) rowh = 18;
+    double ns = rowh >= 14 ? 0.75 : rowh >= 12 ? 0.625 : 0;              /* scale of the channel numbers, 0 = none */
+    int numw = ns > 0 ? (int)(16 * ns) + 8 : 0;
+    int colw = 592 / cols, panw = cols == 3 ? 36 : 56, barw = colw - panw - (cols == 3 ? 14 : 20) - numw, rad = rowh >= 14 ? 3 : 2;
     if (stage == 0) {
+        char b[160];
         gfx_grad(0, 0, GFX_W, GFX_H, PAL_BG0, 255, PAL_BG1, 255);        /* covers the whole screen: no clear needed */
         gcard(10, 8, 620, 464, 12);
-        gfx_rrect(24, 20, 592, 6, 3, PAL_FAINT, 41, PAL_FAINT, 41);
+        /* title, time */
+        const char *ti = song->title[0] ? song->title : gname; int tmax = 38; snprintf(b, sizeof b, "%.*s", tmax, ti);
+        gfx_text(24, 16, 1.5, 0xEBF0FF, 255, b);
+        int el = (int)(now() - gplay_t0); snprintf(b, sizeof b, "%d:%02d", el / 60, el % 60);
+        gfx_text(616 - gfx_text_w(1.5, b), 16, 1.5, 0x8594BD, 255, b);
+        /* info line */
+        snprintf(b, sizeof b, "Order %d/%d   Pattern %d   Row %d   Tempo %d", o, song->nord, p, r, itp_hw_tempo(pl));
+        gfx_text(24, 46, 1.0, 0x8594BD, 255, b);
+        snprintf(b, sizeof b, "Voices %d/%d   Gain %.2f", used_now, nvoice, gain);
+        gfx_text(616 - gfx_text_w(1.0, b), 46, 1.0, PAL_VC[0], 230, b);
+        /* position in the song */
+        gfx_rrect(24, 70, 592, 6, 3, PAL_FAINT, 41, PAL_FAINT, 41);
         int pw = song->nord > 0 ? (int)(592.0 * (o + 1) / song->nord) : 0;
-        if (pw > 4) { gfx_rrect(24, 20, pw, 6, 3, PAL_VC[0], 230, PAL_VC[1], 230); gfx_glow(24 + pw, 23, 8, PAL_VC[1], 120); }
-        double gg = log(gain / 0.05) / log(3.0 / 0.05); gg = gg < 0 ? 0 : gg > 1 ? 1 : gg;
-        double vv = nvoice > 0 ? (double)used_now / nvoice : 0; vv = vv > 1 ? 1 : vv;
-        gfx_rrect(24, 34, 150, 4, 2, PAL_FAINT, 41, PAL_FAINT, 41); if (gg > 0.02) gfx_rrect(24, 34, (int)(150 * gg), 4, 2, PAL_VC[2], 230, mixc(PAL_VC[2], 0xFFFFFF, 0.2), 230);
-        gfx_rrect(616 - 150, 34, 150, 4, 2, PAL_FAINT, 41, PAL_FAINT, 41); if (vv > 0.02) gfx_rrect(616 - (int)(150 * vv), 34, (int)(150 * vv), 4, 2, PAL_VC[0], 230, PAL_VC[0], 230);
-        { double q = (ggamma - 0.3) / 2.7; gfx_rrect(270, 34, 100, 4, 2, PAL_FAINT, 41, PAL_FAINT, 41); gfx_rrect(270, 34, (int)(100 * q) + 2, 4, 2, 0xB0B8D0, 200, 0xB0B8D0, 200); }
+        if (pw > 4) { gfx_rrect(24, 70, pw, 6, 3, PAL_VC[0], 230, PAL_VC[1], 230); gfx_glow(24 + pw, 73, 14, PAL_VC[1], 200); }
+        gfx_text(24, 82, 0.75, 0x4D5980, 255, "CHANNELS");
     } else if (stage <= nch) {
         int ch = stage - 1;
         int cx = 24 + (ch / rows) * colw, cy = top + (ch % rows) * rowh, bh = rowh - 4; if (bh < 4) bh = 4;
         double f = level_step(ch);
         uint32_t lc = PAL_VC[ch % 3], l2 = f > 0.9 ? PAL_WARN : f > 0.72 ? PAL_VC[2] : lc;
+        if (ns > 0) { char nb[8]; snprintf(nb, sizeof nb, "%02d", ch + 1); gfx_text(cx, cy + (rowh - (int)(16 * ns)) / 2 - 1, ns, 0x4D5980, 255, nb); }
+        cx += numw;
         gfx_rrect(cx, cy, barw, bh, rad, PAL_FAINT, 41, PAL_FAINT, 41);
         int lw = (int)(barw * f);
         if (lw > 2 * rad) {
             gfx_rrect(cx, cy, lw, bh, rad, mixc(l2, 0xFFFFFF, 0.12), 217, l2, 217);
             gfx_grad(cx + 1, cy + 1, lw - 2, bh / 2, 0xFFFFFF, 71, 0xFFFFFF, 0);          /* gloss */
         }
-        if (f > gpk[ch]) gpk[ch] = f; else { gpk[ch] -= 0.025 * gdt; if (gpk[ch] < f) gpk[ch] = f; }
+        if (f >= gpk[ch]) { gpk[ch] = f; gpkhold[ch] = 0.5; } else if (gpkhold[ch] > 0) gpkhold[ch] -= gdt * 0.04; else { gpk[ch] -= 0.6 * gdt * 0.04; if (gpk[ch] < f) gpk[ch] = f; }
         if (gpk[ch] > 0.03) gfx_rect_a(cx + (int)(barw * gpk[ch]) - 1, cy, 2, bh, mixc(lc, 0xFFFFFF, 0.5), 230);
         int px = cx + barw + 10;
         gfx_rect_a(px, cy + bh / 2, panw, 1, PAL_FAINT, 120); gfx_rect_a(px + panw / 2 - 1, cy + bh / 2 - 1, 2, 3, PAL_FAINT, 230);
         if (panlive[ch]) {
             int m = (int)(panpos[ch] * (panw - 6) + 0.5); double act = 0.35 + 0.65 * f;
-            if (f > 0.04) gfx_glow(px + m + 3, cy + bh / 2, 8, lc, (int)(act * 150));
+            if (f > 0.04) gfx_glow(px + m + 3, cy + bh / 2, 11, lc, (int)(act * 200));
             gfx_rrect(px + m, cy + bh / 2 - 3, 6, 7, 3, mixc(lc, 0xFFFFFF, 0.3), (int)(act * 255), mixc(lc, 0xFFFFFF, 0.3), (int)(act * 255));
         }
     } else gfx_end();
@@ -427,7 +456,7 @@ static int play_song(const char *path, const char *name) {      /* 0 = ok, 1 = c
     if (upload(&words)) { message("upload to the card failed (card memory full?)"); it_free(song); song = NULL; return 1; }
     memset(slot, 0, sizeof slot); stop_all();
     wanted_peak = stolen_total = stolen_all = stolen_loud = used_now = fail = 0;
-    memset(lvl, 0, sizeof lvl); for (int i = 0; i < 64; i++) lvl[i] = -99; memset(panlive, 0, sizeof panlive);
+    memset(lvl, 0, sizeof lvl); for (int i = 0; i < 64; i++) lvl[i] = -99; memset(panlive, 0, sizeof panlive); memset(glv, 0, sizeof glv); memset(gpk, 0, sizeof gpk); memset(gpkhold, 0, sizeof gpkhold); memset(chpk_acc, 0, sizeof chpk_acc);
     pl = itp_new(song, RATE);
     gmode = 0; gst = -1; gframes = glate = 0; gdraw_total = glate_max = 0;
     if (gfx_mode != 2) {
@@ -436,6 +465,7 @@ static int play_song(const char *path, const char *name) {      /* 0 = ok, 1 = c
     }
     { FILE *lf = fopen("ITLOG.TXT", "a"); if (lf) { fprintf(lf, "---- %s  %d channels, %d orders, voices %d, %s\n", name, song->nch, song->nord, nvoice, gmode ? "3dfx graphics" : "text screen"); fclose(lf); } }
     lg_tick = lg_tickmax = lg_slice = lg_s0 = lg_ch = lg_wait = lg_framewall = lg_framemax = 0; lg_ticks = lg_s0n = lg_chn = lg_frames = lg_late = 0; lg_latemax = 0; lg_last = now();
+    gname = name; gplay_t0 = now();
     double t = now(), t0 = t, lastshow = 0; long ticks = 0; int ended = 0;
     while (1) {
         if (kbhit()) { int k = getkey(); if (k == K_Escape) break; if (k == K_Right) itp_hw_seek(pl, 1); if (k == K_Left) itp_hw_seek(pl, -1); if (gmode && k == 'g') gamma_set(ggamma - 0.1); if (gmode && k == 'G') gamma_set(ggamma + 0.1); if (k == '+' || k == '=') gain *= 1.12; if (k == '-') gain /= 1.12; if (gain > 3) gain = 3; if (gain < 0.05) gain = 0.05; }
@@ -470,7 +500,7 @@ static int play_song(const char *path, const char *name) {      /* 0 = ok, 1 = c
 }
 
 /* ---------------- file browser ---------------- */
-typedef struct { char name[64]; int isdir; long size; } Ent;
+typedef struct { char name[64]; int isdir; long size; int nch; } Ent;          /* nch: channels of an IT file from its header, 0 = unknown */
 static Ent *ents; static int nents, capents;
 
 static int cmpent(const void *a, const void *b) {
@@ -481,6 +511,31 @@ static int cmpent(const void *a, const void *b) {
 }
 static int isit(const char *n) { size_t l = strlen(n); return l > 3 && !strcasecmp(n + l - 3, ".it"); }
 
+static int it_channels(const char *path) {         /* the channels an IT file really uses: the highest channel with any note data in the patterns */
+    FILE *f = fopen(path, "rb"); if (!f) return 0;
+    unsigned char h[0xC0]; int n = 0;
+    if (fread(h, 1, 0x30, f) != 0x30 || memcmp(h, "IMPM", 4)) { fclose(f); return 0; }
+    int ordn = h[0x20] | h[0x21] << 8, insn = h[0x22] | h[0x23] << 8, smpn = h[0x24] | h[0x25] << 8, patn = h[0x26] | h[0x27] << 8;
+    if (patn > 256) patn = 256;
+    static unsigned long offs[256]; static unsigned char pd[65536 + 16];
+    fseek(f, 0xC0 + ordn + insn * 4 + smpn * 4, SEEK_SET);
+    for (int i = 0; i < patn; i++) { unsigned char q[4]; if (fread(q, 1, 4, f) != 4) { fclose(f); return n; } offs[i] = q[0] | q[1] << 8 | q[2] << 16 | (unsigned long)q[3] << 24; }
+    for (int i = 0; i < patn && n < 64; i++) {
+        if (!offs[i]) continue;
+        unsigned char ph[8]; fseek(f, (long)offs[i], SEEK_SET); if (fread(ph, 1, 8, f) != 8) continue;
+        int len = ph[0] | ph[1] << 8, rows = ph[2] | ph[3] << 8; if (len > 65536) continue;
+        if ((int)fread(pd, 1, len, f) != len) continue;
+        unsigned char mk[64]; memset(mk, 0, sizeof mk); int p = 0, row = 0;
+        while (row < rows && p < len) {
+            int b = pd[p++]; if (b == 0) { row++; continue; }
+            int ch = (b - 1) & 63; if (b & 128) { if (p >= len) break; mk[ch] = pd[p++]; }
+            int m = mk[ch];
+            if (m & 0xF) { if (ch + 1 > n) n = ch + 1; } else if (m & 0xF0) { if (ch + 1 > n) n = ch + 1; }
+            p += ((m & 1) ? 1 : 0) + ((m & 2) ? 1 : 0) + ((m & 4) ? 1 : 0) + ((m & 8) ? 2 : 0);
+        }
+    }
+    fclose(f); return n;
+}
 static void readdir_all(void) {
     nents = 0;
     DIR *d = opendir("."); if (!d) return;
@@ -491,7 +546,7 @@ static void readdir_all(void) {
         if (!strcmp(e->d_name, ".")) continue;
         if (!isdir && !isit(e->d_name)) continue;
         if (nents == capents) { capents = capents ? capents * 2 : 256; ents = realloc(ents, capents * sizeof *ents); }
-        strncpy(ents[nents].name, e->d_name, 63); ents[nents].name[63] = 0; ents[nents].isdir = isdir; ents[nents].size = (long)st.st_size; nents++;
+        strncpy(ents[nents].name, e->d_name, 63); ents[nents].name[63] = 0; ents[nents].isdir = isdir; ents[nents].size = (long)st.st_size; ents[nents].nch = isdir ? 0 : it_channels(e->d_name); nents++;
     }
     closedir(d);
     qsort(ents, nents, sizeof *ents, cmpent);
@@ -520,9 +575,9 @@ static int browse(char *out, int outsz) {                   /* 1 = file chosen, 
         textf(1, 2, ATTR(C_YELLOW, C_BLACK), "%s", cwd);
         for (int i = 0; i < vis && top + i < nents; i++) {
             Ent *e = &ents[top + i]; int a = (top + i == sel) ? ATTR(C_BLACK, C_GREY) : e->isdir ? ATTR(C_LCYAN, C_BLACK) : ATTR(C_WHITE, C_BLACK);
-            for (int x = 1; x < 44; x++) put(x, 4 + i, ' ', a);
+            for (int x = 1; x < 48; x++) put(x, 4 + i, ' ', a);
             text(2, 4 + i, a, e->name, 27);
-            if (e->isdir) text(30, 4 + i, a, "<DIR>", -1); else textf(30, 4 + i, a, "%9ld", e->size);
+            if (e->isdir) text(30, 4 + i, a, "<DIR>", -1); else { textf(30, 4 + i, a, "%9ld", e->size); if (e->nch) textf(41, 4 + i, a, "%2d ch", e->nch); }
         }
         if (!nents) text(2, 4, ATTR(C_DGREY, C_BLACK), "(no .IT files here)", -1);
         fillrow(SH - 1, ATTR(C_BLACK, C_GREY)); text(1, SH - 1, ATTR(C_BLACK, C_GREY), "Up/Down/PgUp/PgDn  Enter play/open  Backspace up  Tab drive  ESC quit", -1);
