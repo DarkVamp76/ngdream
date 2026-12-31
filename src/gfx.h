@@ -15,7 +15,9 @@ void        gfx_rect(int x, int y, int w, int h, uint32_t rgb);
 void        gfx_end(void);                         /* show the frame */
 /* colours are 0xRRGGBB, alpha 0..255; every shape is blended over what is there (gfx_blend(1): added, for glow) */
 void        gfx_blend(int additive);
-int         gfx_pending(void);                     /* frames the card has not shown yet (0 = a new frame can start without waiting) */
+int         gfx_pending(void);
+int         gfx_nbuf(void);                        /* colour buffers of the card (3 = triple buffering) */
+void        gfx_fill(int x, int y, int w, int h, uint32_t rgb);   /* opaque flat rectangle by the fast fill of the card */                     /* frames the card has not shown yet (0 = a new frame can start without waiting) */
 void        gfx_bench(double *call_us, double *tri_us);
 void        gfx_swaptest(double *swap_ms, double *done_ms, int interval);   /* empty frames: time from one swap to the next, and until the card reports no swap pending */   /* cost of an empty call and of a small triangle, microseconds */
 void        gfx_gamma(double g);                   /* gamma of the card (1.0 = linear); >1 brighter, <1 darker */
@@ -41,6 +43,8 @@ static inline void gfx_rect(int x, int y, int w, int h, uint32_t c) { (void)x; (
 static inline void gfx_end(void) {}
 static inline void gfx_blend(int a) { (void)a; }
 static inline int gfx_pending(void) { return 0; }
+static inline int gfx_nbuf(void) { return 2; }
+static inline void gfx_fill(int x, int y, int w, int h, uint32_t c) { (void)x; (void)y; (void)w; (void)h; (void)c; }
 static inline void gfx_bench(double *c, double *t) { *c = *t = 0; }
 static inline void gfx_swaptest(double *a, double *b, int i) { (void)i; *a = *b = 0; }
 static inline void gfx_gamma(double g) { (void)g; }

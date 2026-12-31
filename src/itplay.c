@@ -291,9 +291,17 @@ static uint32_t mixc(uint32_t a, uint32_t b, double t) {
     int r = (int)(((a >> 16) & 255) * (1 - t) + ((b >> 16) & 255) * t + 0.5), g = (int)(((a >> 8) & 255) * (1 - t) + ((b >> 8) & 255) * t + 0.5), bl = (int)((a & 255) * (1 - t) + (b & 255) * t + 0.5);
     return (uint32_t)(r << 16 | g << 8 | bl);
 }
+static void gcard_fill(void) {                       /* background and card interior by the fast fill (bands for the gradient); the rounded corners follow in gcard */
+    const int x = 10, y = 8, w = 620, h = 464, r = 12, NB = 8;
+    uint32_t bg = mixc(PAL_BG0, PAL_BG1, 0.5), ct = mixc(PAL_CARD, 0x1B2238, 0.5);
+    gfx_fill(0, 0, GFX_W, y + r, bg); gfx_fill(0, y + h - r, GFX_W, GFX_H - (y + h - r), bg);
+    gfx_fill(0, y + r, x, h - 2 * r, bg); gfx_fill(x + w, y + r, GFX_W - x - w, h - 2 * r, bg);
+    for (int i = 0; i < NB; i++) { int a = y + r + (h - 2 * r) * i / NB, b = y + r + (h - 2 * r) * (i + 1) / NB; gfx_fill(x, a, w, b - a, mixc(ct, PAL_CARD, (i + 0.5) / NB)); }
+}
 static void gcard(int x, int y, int w, int h, int r) {          /* cheap on the card: one opaque fill, a thin shadow strip, a thin edge line (no big blended areas) */
     gfx_grad(x + 8, y + h, w - 16, 7, 0x000000, 70, 0x000000, 0);                                       /* shadow below */
-    gfx_rrect(x, y, w, h, r, mixc(PAL_CARD, 0x1B2238, 0.5), 255, PAL_CARD, 255);
+    { uint32_t ct = mixc(PAL_CARD, 0x1B2238, 0.5);            /* the rounded rows at the top and bottom; the middle was filled by gcard_fill */
+      for (int i = 0; i < r; i++) { double dy = r - i - 0.5; int inset = r - (int)(sqrt((double)r * r - dy * dy) + 0.5); gfx_rect(x + inset, y + i, w - 2 * inset, 1, ct); gfx_rect(x + inset, y + h - 1 - i, w - 2 * inset, 1, PAL_CARD); } }
     gfx_rect_a(x + r, y, w - 2 * r, 1, PAL_EDGE, 140); gfx_rect_a(x + r, y + h - 1, w - 2 * r, 1, PAL_EDGE, 140);
     gfx_rect_a(x, y + r, 1, h - 2 * r, PAL_EDGE, 140); gfx_rect_a(x + w - 1, y + r, 1, h - 2 * r, PAL_EDGE, 140);
 }
@@ -385,8 +393,8 @@ static void cells_update(void) {            /* the notes and effects of the row 
 
 #define V_TOP 98            /* the views start here and end at V_BOT */
 #define V_BOT 442
-#define PV_R 20             /* rows of the pattern view */
-#define PV_N 6              /* channels of the pattern view */
+#define PV_R 24             /* rows of the pattern view */
+#define PV_N 10              /* channels of the pattern view */
 #define SV_R 22             /* sample rows of the song view (two columns) */
 #define MX_CHUNKS 8
 static double ews_ang, ews_act;
@@ -442,24 +450,24 @@ static void view_pattern(int stage) {
     int o = fo_, p = fp_, r = fr_, nch = view_nch(); (void)o;
     int valid = p >= 0 && p < song->npat, nrows = valid && song->pat[p] ? song->rows[p] : 64;
     int ch0 = pv_ch0; if (ch0 >= nch) ch0 = ((nch - 1) / PV_N) * PV_N; if (ch0 < 0) ch0 = 0; pv_ch0 = ch0;
-    const int y0 = V_TOP + 20, rh = 16;
+    const int y0 = V_TOP + 16, rh = 13;
     if (stage == 1) {
         char b[16]; gfx_text(24, V_TOP, 0.75, 0x4D5980, 255, "ROW");
-        for (int k = 0; k < PV_N && ch0 + k < nch; k++) { snprintf(b, sizeof b, "CH %02d", ch0 + k + 1); gfx_text(24 + 40 + k * 88, V_TOP, 0.75, PAL_VC[(ch0 + k) % 3], 255, b); }
+        for (int k = 0; k < PV_N && ch0 + k < nch; k++) { snprintf(b, sizeof b, "%02d", ch0 + k + 1); gfx_text(24 + 28 + k * 56, V_TOP, 0.75, PAL_VC[(ch0 + k) % 3], 255, b); }
         if (nch > PV_N) { snprintf(b, sizeof b, "%d/%d", ch0 / PV_N + 1, (nch + PV_N - 1) / PV_N); gfx_text(616 - gfx_text_w(0.75, b), V_TOP, 0.75, 0x4D5980, 255, b); }
         return;
     }
     int k = stage - 2, row = r - PV_R / 2 + k, y = y0 + k * rh;
     if (row < 0 || row >= nrows) return;
-    if (row == r) gfx_rrect(20, y - 1, 600, rh, 3, 0x3DE0FF, 38, 0x3DE0FF, 38);
-    char b[16]; snprintf(b, sizeof b, "%03d", row); gfx_text(24, y, 1.0, row == r ? 0xEBF0FF : (row % 4 == 0 ? 0x8594BD : 0x4D5980), 255, b);
+    if (row == r) gfx_rrect(20, y - 1, 596, rh, 3, 0x3DE0FF, 38, 0x3DE0FF, 38);
+    char b[16]; snprintf(b, sizeof b, "%03d", row); gfx_text(24, y, 0.75, row == r ? 0xEBF0FF : (row % 4 == 0 ? 0x8594BD : 0x4D5980), 255, b);
     if (!valid || !song->pat[p]) return;
     for (int c = 0; c < PV_N && ch0 + c < nch; c++) {
-        const ITCell *cell = &song->pat[p][(size_t)row * 64 + ch0 + c]; int x = 24 + 40 + c * 88;
+        const ITCell *cell = &song->pat[p][(size_t)row * 64 + ch0 + c]; int x = 24 + 28 + c * 56;
         char nb[4], fb[4]; cell_note(cell, nb); cell_fx3(cell, fb);
-        if (nb[0]) gfx_text(x, y, 1.0, row == r ? 0xFFFFFF : 0xDCE2F5, 255, nb);
-        if (cell->has & IT_HAS_INST) { char ib[4]; snprintf(ib, sizeof ib, "%02d", cell->inst % 100); gfx_text(x + 32, y, 1.0, 0x8594BD, 255, ib); }
-        if (fb[0]) { int cls = (cell->has & IT_HAS_CMD) ? fx_class(cell) : 1; gfx_text(x + 56 + 0, y, 1.0, FXCOL[cls < 6 ? cls : 5], 255, fb); }
+        if (nb[0]) gfx_text(x, y, 0.75, row == r ? 0xFFFFFF : 0xDCE2F5, 255, nb);
+        if (cell->has & IT_HAS_INST) { char ib[4]; snprintf(ib, sizeof ib, "%02d", cell->inst % 100); gfx_text(x + 20, y, 0.75, 0x8594BD, 255, ib); }
+        if (fb[0]) { int cls = (cell->has & IT_HAS_CMD) ? fx_class(cell) : 1; gfx_text(x + 34, y, 0.75, FXCOL[cls < 6 ? cls : 5], 255, fb); }
     }
 }
 static void view_song(int stage) {
@@ -565,7 +573,7 @@ static void draw_play_stage(int stage) {
     o = fo_; p = fp_; r = fr_;
     if (stage == 0) {
         char b[160];
-        gfx_grad(0, 0, GFX_W, GFX_H, PAL_BG0, 255, PAL_BG1, 255);        /* covers the whole screen: no clear needed */
+        gcard_fill();                                                      /* the whole screen by the fast fill: no clear needed */
         gcard(10, 8, 620, 464, 12);
         const char *ti = song->title[0] ? song->title : gname; snprintf(b, sizeof b, "%.38s", ti);
         gfx_text(24, 16, 1.5, 0xEBF0FF, 255, b);
@@ -611,7 +619,7 @@ static int gst = -1;                                   /* stage of the frame bei
 static double gframe0, gdraw_total; static long gframes, glate; static double glate_max;
 static void gfx_slice(double deadline) {                /* draws until the deadline (or the end of the frame) */
     double w = now();
-    if (gst < 0) { if (w - gframe0 < 0.012) return; if (gfx_pending() > 0) { lg_pend++; return; } gdt = (w - gframe0) / 0.04; if (gdt > 8) gdt = 8; gframe0 = w; gst = 0; }
+    if (gst < 0) { if (gfx_pending() >= gfx_nbuf() - 1) { lg_pend++; return; } gdt = (w - gframe0) / 0.04; if (gdt > 8) gdt = 8; gframe0 = w; gst = 0; }
     int nch = view_stages();
     while (gst >= 0 && now() < deadline) {
         double a = now();

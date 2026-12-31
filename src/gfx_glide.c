@@ -10,7 +10,12 @@
 #include <sys/movedata.h>
 #include "flat.h"
 
-static int blend_mode;
+static int blend_mode, nbuf = 2;
+static int clipbox_ok(int *x, int *y, int *w, int *h) {
+    if (*x < 0) { *w += *x; *x = 0; } if (*y < 0) { *h += *y; *y = 0; }
+    if (*x + *w > GFX_W) *w = GFX_W - *x; if (*y + *h > GFX_H) *h = GFX_H - *y;
+    return *w > 0 && *h > 0;
+}
 static LEMod *mod; static int is_open, glide_up; static char errbuf[200];
 typedef struct { float x, y, z, r, g, b, ooz, a, oow; float tmu[9]; } Vtx;   /* GrVertex with room for three TMUs */
 
@@ -69,13 +74,15 @@ int gfx_open(const char *ovl) {
     le_use_linear(flat_base());
     if (!mod) { mod = le_load(ovl, err, sizeof err); if (!mod) { snprintf(errbuf, sizeof errbuf, "%s: %s", ovl, err); return 3; } }
     static const char *need[] = { "_GRGLIDEINIT@0", "_GRSSTQUERYHARDWARE@4", "_GRSSTSELECT@4", "_GRSSTWINOPEN@28", "_GRCOLORCOMBINE@20", "_GRCONSTANTCOLORVALUE@4",
-                                  "_GRBUFFERCLEAR@12", "_GRBUFFERSWAP@4", "_GRDRAWTRIANGLE@12", "_GRSSTWINCLOSE@0", "_GRGLIDESHUTDOWN@0", "_GRDEPTHBUFFERMODE@4", "_GRALPHACOMBINE@20", "_GRALPHABLENDFUNCTION@16", "_GRGAMMACORRECTIONVALUE@4", "_GRBUFFERNUMPENDING@0" };
+                                  "_GRBUFFERCLEAR@12", "_GRBUFFERSWAP@4", "_GRDRAWTRIANGLE@12", "_GRCLIPWINDOW@16", "_GRSSTWINCLOSE@0", "_GRGLIDESHUTDOWN@0", "_GRDEPTHBUFFERMODE@4", "_GRALPHACOMBINE@20", "_GRALPHABLENDFUNCTION@16", "_GRGAMMACORRECTIONVALUE@4", "_GRBUFFERNUMPENDING@0" };
     for (unsigned i = 0; i < sizeof need / sizeof *need; i++) if (!F(need[i])) { snprintf(errbuf, sizeof errbuf, "%s: export %s missing", ovl, need[i]); return 4; }
     CALL0("_GRGLIDEINIT@0"); glide_up = 1;
     static uint32_t hw[1024]; memset(hw, 0, sizeof hw);
     if (!CALL("_GRSSTQUERYHARDWARE@4", flat_lin(hw)) || (int)hw[0] < 1) { CALL0("_GRGLIDESHUTDOWN@0"); glide_up = 0; strcpy(errbuf, "no 3dfx card found"); return 5; }
     CALL("_GRSSTSELECT@4", 0);
-    if (!CALL("_GRSSTWINOPEN@28", 0, 7 /*640x480*/, 0 /*60 Hz*/, 0 /*ARGB*/, 0 /*upper left*/, 2, 0)) { CALL0("_GRGLIDESHUTDOWN@0"); glide_up = 0; strcpy(errbuf, "grSstWinOpen failed"); return 6; }
+    nbuf = 3;                                                              /* triple buffering: the next frame is drawn while one waits for the vertical retrace */
+    if (!CALL("_GRSSTWINOPEN@28", 0, 7 /*640x480*/, 0 /*60 Hz*/, 0 /*ARGB*/, 0 /*upper left*/, 3, 0)) { nbuf = 2;
+      if (!CALL("_GRSSTWINOPEN@28", 0, 7, 0, 0, 0, 2, 0)) { CALL0("_GRGLIDESHUTDOWN@0"); glide_up = 0; strcpy(errbuf, "grSstWinOpen failed"); return 6; } }
     CALL("_GRCOLORCOMBINE@20", 1 /*LOCAL*/, 0 /*FACTOR NONE*/, 0 /*LOCAL ITERATED*/, 2 /*OTHER NONE*/, 0);       /* the colour (and alpha) of a shape comes from its corners */
     CALL("_GRALPHACOMBINE@20", 1, 0, 0, 2, 0);
     CALL("_GRALPHABLENDFUNCTION@16", 1, 5, 0, 0); blend_mode = 0;          /* normal alpha blending */
@@ -89,9 +96,16 @@ void gfx_close(void) {
     CALL0("_GRSSTWINCLOSE@0"); CALL0("_GRGLIDESHUTDOWN@0"); is_open = 0; glide_up = 0;
 }
 
+void gfx_fill(int x, int y, int w, int h, uint32_t rgb) {      /* the fast fill of the card (twice the speed of a drawn rectangle): through the clip window */
+    if (!is_open || !clipbox_ok(&x, &y, &w, &h)) return;
+    CALL("_GRCLIPWINDOW@16", (uint32_t)x, (uint32_t)y, (uint32_t)(x + w), (uint32_t)(y + h));
+    CALL("_GRBUFFERCLEAR@12", rgb & 0xFFFFFF, 0, 0xFFFF);
+    CALL("_GRCLIPWINDOW@16", 0, 0, GFX_W, GFX_H);
+}
 void gfx_begin(uint32_t rgb) { if (is_open) CALL("_GRBUFFERCLEAR@12", rgb & 0xFFFFFF, 0, 0xFFFF); }
 void gfx_end(void) { if (is_open) CALL("_GRBUFFERSWAP@4", 1); }
 
+int gfx_nbuf(void) { return nbuf; }
 int gfx_pending(void) { return is_open ? (int)CALL0("_GRBUFFERNUMPENDING@0") : 0; }
 void gfx_bench(double *call_us, double *tri_us) {
     *call_us = *tri_us = 0; if (!is_open) return;
