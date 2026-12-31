@@ -175,6 +175,44 @@ void gfx_rrect(int x, int y, int w, int h, int r, uint32_t ct, int at, uint32_t 
     double t0 = (double)r / h, t1 = 1.0 - (double)r / h;
     gfx_grad(x, y + r, w, h - 2 * r, lerpc(ct, cb, t0), GA(t0), lerpc(ct, cb, t1), GA(t1));
 }
+/* ---- pictures of 256x128 RGB565 in the texture memory behind the atlas ---- */
+static TexInfo pinfo[2]; static uint32_t paddr[2], patlas_end;
+void gfx_photo_load(int id, const uint16_t *px) {
+    if (!is_open || !tex_ok || id < 0 || id > 1) return;
+    static uint16_t buf[2][256 * 128]; memcpy(buf[id], px, sizeof buf[id]);
+    uint32_t base = CALL("_GRTEXMINADDRESS@4", 0);
+    paddr[id] = base + 65536 + (uint32_t)id * 65536;
+    pinfo[id].smallLod = 0; pinfo[id].largeLod = 0; pinfo[id].aspect = 2 /*2:1*/; pinfo[id].format = 10 /*RGB_565*/; pinfo[id].data = flat_lin(buf[id]);
+    CALL("_GRTEXDOWNLOADMIPMAP@16", 0, paddr[id], 3, flat_lin(&pinfo[id]));
+}
+void gfx_tri(const float *x, const float *y, uint32_t rgb) {
+    if (!is_open) return;
+    static Vtx t[3]; apply_mode(2);
+    for (int i = 0; i < 3; i++) { t[i].x = x[i]; t[i].y = y[i]; setc(&t[i], rgb, 255); t[i].oow = 1.0f; }
+    CALL("_GRDRAWTRIANGLE@12", flat_lin(&t[0]), flat_lin(&t[1]), flat_lin(&t[2]));
+}
+static int photo_id = -1;
+void gfx_photo_begin(int id) {
+    if (!is_open || !tex_ok || !paddr[id]) { photo_id = -1; return; }
+    photo_id = id; apply_mode(2);
+    CALL("_GRTEXSOURCE@16", 0, paddr[id], 3, flat_lin(&pinfo[id]));
+    CALL("_GRCOLORCOMBINE@20", 3 /*SCALE_OTHER*/, 1 /*LOCAL*/, 0 /*ITERATED*/, 1 /*TEXTURE*/, 0);       /* texture times the flat shade */
+}
+void gfx_ptri(const float *x, const float *y, const float *oow, const float *s, const float *t, int shade) {
+    if (photo_id < 0) return;
+    static Vtx v[3];
+    for (int i = 0; i < 3; i++) {
+        v[i].x = x[i]; v[i].y = y[i]; v[i].r = v[i].g = v[i].b = (float)shade; v[i].a = 255; v[i].oow = oow[i];
+        v[i].tmu[0] = s[i] * oow[i]; v[i].tmu[1] = t[i] * oow[i]; v[i].tmu[2] = oow[i];
+    }
+    CALL("_GRDRAWTRIANGLE@12", flat_lin(&v[0]), flat_lin(&v[1]), flat_lin(&v[2]));
+}
+void gfx_photo_end(void) {
+    if (photo_id < 0) return;
+    CALL("_GRCOLORCOMBINE@20", 1, 0, 0, 2, 0);
+    if (tex_ok) CALL("_GRTEXSOURCE@16", 0, CALL("_GRTEXMINADDRESS@4", 0), 3, flat_lin(&tinfo));
+    photo_id = -1;
+}
 void gfx_line(float x0, float y0, float x1, float y1, uint32_t rgb, int a) {
     if (!is_open) return;
     static Vtx l[2]; apply_mode(add_flag ? 1 : (a >= 255 ? 2 : 0));

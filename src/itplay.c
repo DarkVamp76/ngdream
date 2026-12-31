@@ -22,6 +22,7 @@
 #include "../core/it.h"
 #include "sam9407.h"
 #include "gfx.h"
+#include "ews3d.h"
 
 #define NSLOT 192
 #define TAIL 16u                 /* zero words behind every sample: one-shots loop over them */
@@ -53,6 +54,7 @@ static double now(void) { return (double)uclock() / UCLOCKS_PER_SEC; }
 
 /* ---------------- sample upload ---------------- */
 static void progress(int i, int n, unsigned long kb);
+static int gbase; static uint32_t card_words, st_maxlen; static int st_stereo, st_cross, st_maxn;
 static int upload(uint32_t *total_words) {
     uint32_t a = 0x100000;                     /* bank 4: free RAM on the EWS64S (map read from the card) */
     static uint16_t tmp[8192];
@@ -307,7 +309,7 @@ static int gview;                                  /* 0..7 = F1..F8 */
 static int fo_, fp_, fr_;                          /* position of the song when the current frame was started: all slices of a frame use it */
 static int pv_ch0;                                 /* pattern view: first channel shown */
 static const char *const VIEWNAME[8] = { "Channels", "Pattern", "Song", "Keys", "Scopes", "Orb", "Voxel", "Mixer" };
-static const int VIEWOK[8] = { 1, 1, 1, 1, 1, 0, 0, 0 };
+static const int VIEWOK[8] = { 1, 1, 1, 1, 1, 0, 0, 1 };
 static const uint32_t FXCOL[6] = { 0x4D5980, 0xFFC247, 0x3DE0FF, 0xFF5CCC, 0xFF7359, 0x59F28C };
 
 static char ch_note[64][4]; static double ch_note_t[64]; static char ch_fx[64][28]; static uint8_t ch_fxcls[64]; static double ch_fx_t[64];
@@ -386,6 +388,8 @@ static void cells_update(void) {            /* the notes and effects of the row 
 #define PV_R 20             /* rows of the pattern view */
 #define PV_N 6              /* channels of the pattern view */
 #define SV_R 22             /* sample rows of the song view (two columns) */
+#define MX_CHUNKS 8
+static double ews_ang, ews_act;
 static int view_nch(void) { return song->nch > 0 ? (song->nch > 64 ? 64 : song->nch) : 1; }
 static int view_stages(void) {
     switch (gview) {
@@ -393,6 +397,7 @@ static int view_stages(void) {
     case 1: return 1 + PV_R;
     case 2: return 1 + SV_R;
     case 4: return view_nch();
+    case 7: return 1 + MX_CHUNKS;
     default: return 1;
     }
 }
@@ -511,6 +516,36 @@ static void view_scopes(int stage) {
         px = x; py = y;
     }
 }
+
+static void view_mixer(int stage) {
+    char b[120];
+    if (stage == 1) {
+        gfx_rrect(24, V_TOP, 304, V_BOT - V_TOP - 4, 6, PAL_FAINT, 22, PAL_FAINT, 22);
+        double act = 0; for (int ch = 0; ch < 64; ch++) if (glv[ch] > act) act = glv[ch];
+        ews_ang += gdt * 0.55 * 0.04; if (ews_ang > 6.2831853) ews_ang -= 6.2831853;
+        ews_begin(ews_ang, 0.17, act, 24 + 152, V_TOP + (V_BOT - V_TOP) / 2 - 48, 284);
+        int x = 344, y = V_TOP;
+        gfx_text(x, y, 0.75, 0x4D5980, 255, "CARD"); y += 18;
+        gfx_text(x, y, 1.0, 0xEBF0FF, 255, "TERRATEC EWS64"); y += 22;
+        snprintf(b, sizeof b, "SAM9407   44.1 kHz   port %Xh", gbase); gfx_text(x, y, 0.75, 0x8594BD, 255, b); y += 16;
+        snprintf(b, sizeof b, "Voices  %d / %d", used_now, nvoice); gfx_text(x, y, 1.0, 0x3DE0FF, 255, b); y += 26;
+        double kb = card_words * 2.0 / 1024, tot = (MEMEND - 0x100000u) * 2.0 / 1024, f = kb / tot;
+        gfx_text(x, y, 0.75, 0x4D5980, 255, "SAMPLE RAM"); y += 18;
+        gfx_rrect(x, y, 272, 12, 4, 0x1B2238, 255, 0x1B2238, 255);
+        int bw = (int)(272 * f + 0.5); if (bw < 4 && kb > 0) bw = 4; if (bw > 272) bw = 272;
+        gfx_rrect(x, y, bw, 12, 4, f > 0.85 ? 0xFF7359 : 0x3DE0FF, 255, f > 0.85 ? 0xB04030 : 0xFF5CCC, 255); y += 20;
+        snprintf(b, sizeof b, "%.2f of %.0f MB   (%.1f %%)", kb / 1024, tot / 1024, f * 100); gfx_text(x, y, 0.75, 0xEBF0FF, 255, b); y += 16;
+        snprintf(b, sizeof b, "free %.2f MB", (tot - kb) / 1024); gfx_text(x, y, 0.75, 0x8594BD, 255, b); y += 26;
+        gfx_text(x, y, 0.75, 0x4D5980, 255, "SONG"); y += 18;
+        snprintf(b, sizeof b, "Samples %d   Stereo %d   Cross-bank %d", song->nsmp, st_stereo, st_cross); gfx_text(x, y, 0.75, 0x8594BD, 255, b); y += 16;
+        snprintf(b, sizeof b, "Largest #%d  %.0f KB (16 bit)", st_maxn, st_maxlen * 2.0 / 1024); gfx_text(x, y, 0.75, 0x8594BD, 255, b); y += 16;
+        snprintf(b, sizeof b, "Channels %d   Orders %d   Patterns %d", song->nch, song->nord, song->npat); gfx_text(x, y, 0.75, 0x8594BD, 255, b); y += 16;
+        snprintf(b, sizeof b, "Stolen: audible %d   loud %d   all %d", stolen_total, stolen_loud, stolen_all); gfx_text(x, y, 0.75, 0x8594BD, 255, b); y += 16;
+        snprintf(b, sizeof b, "Peak voices wanted %d", wanted_peak); gfx_text(x, y, 0.75, 0x8594BD, 255, b);
+        return;
+    }
+    ews_draw(55);
+}
 static void view_keys(void) {
     static const char *const K[][2] = { { "F1 .. F8", "switch the view" }, { "Left / Right", "previous / next order" }, { "PgUp / PgDn", "pattern view: other channels" }, { "+ / -", "gain" },
                                        { "g / G", "gamma darker / lighter" }, { "ESC", "stop and back to the file list" } };
@@ -555,7 +590,7 @@ static void draw_play_stage(int stage) {
         return;
     }
     if (stage > view_stages()) { gfx_end(); return; }
-    switch (gview) { case 0: view_channels(stage); break; case 1: view_pattern(stage); break; case 2: view_song(stage); break; case 3: view_keys(); break; case 4: view_scopes(stage); break; default: view_soon(); break; }
+    switch (gview) { case 0: view_channels(stage); break; case 1: view_pattern(stage); break; case 2: view_song(stage); break; case 3: view_keys(); break; case 4: view_scopes(stage); break; case 7: view_mixer(stage); break; default: view_soon(); break; }
 }
 
 /* a log line per second in ITLOG.TXT: what the tick loop and the drawing cost */
@@ -661,13 +696,14 @@ static int play_song(const char *path, const char *name) {      /* 0 = ok, 1 = c
     status("uploading the samples to the card ...");
     uint32_t words;
     if (upload(&words)) { message("upload to the card failed (card memory full?)"); it_free(song); song = NULL; return 1; }
+    card_words = words; st_stereo = st_cross = 0; st_maxlen = 0; for (int i = 1; i <= song->nsmp; i++) { const ITSmp *m = &song->smp[i]; if (!m->len) continue; if (m->data2) st_stereo++; if (iscross(m)) st_cross++; if (m->len > st_maxlen) { st_maxlen = m->len; st_maxn = i; } }
     memset(slot, 0, sizeof slot); stop_all();
     wanted_peak = stolen_total = stolen_all = stolen_loud = used_now = fail = 0;
     memset(lvl, 0, sizeof lvl); for (int i = 0; i < 64; i++) lvl[i] = -99; memset(panlive, 0, sizeof panlive); memset(glv, 0, sizeof glv); memset(gpk, 0, sizeof gpk); memset(gpkhold, 0, sizeof gpkhold); memset(chpk_acc, 0, sizeof chpk_acc);
     pl = itp_new(song, RATE);
     gmode = 0; gst = -1; gframes = glate = 0; gdraw_total = glate_max = 0;
     if (gfx_mode != 2) {
-        if (!gfx_open(gfx_ovl)) { gmode = 1; gamma_load(); gfx_gamma(ggamma); { double cu, tu, s1, d1, s0, d0; gfx_bench(&cu, &tu); gfx_swaptest(&s1, &d1, 1); gfx_swaptest(&s0, &d0, 0); FILE *lf = fopen("ITLOG.TXT", "a"); if (lf) { fprintf(lf, "---- bench: empty call %.1f us, small rectangle (2 triangles) %.1f us; empty frame with swap interval 1: %.1f ms (done after %.1f ms), interval 0: %.1f ms (done after %.1f ms)\n", cu, tu * 2, s1, d1, s0, d0); fclose(lf); } } }
+        if (!gfx_open(gfx_ovl)) { gmode = 1; ews_init(); gamma_load(); gfx_gamma(ggamma); { double cu, tu, s1, d1, s0, d0; gfx_bench(&cu, &tu); gfx_swaptest(&s1, &d1, 1); gfx_swaptest(&s0, &d0, 0); FILE *lf = fopen("ITLOG.TXT", "a"); if (lf) { fprintf(lf, "---- bench: empty call %.1f us, small rectangle (2 triangles) %.1f us; empty frame with swap interval 1: %.1f ms (done after %.1f ms), interval 0: %.1f ms (done after %.1f ms)\n", cu, tu * 2, s1, d1, s0, d0); fclose(lf); } } }
         else if (gfx_mode == 1) { message(gfx_error()); }
     }
     { FILE *lf = fopen("ITLOG.TXT", "a"); if (lf) { fprintf(lf, "---- %s  %d channels, %d orders, voices %d, %s\n", name, song->nch, song->nord, nvoice, gmode ? "3dfx graphics" : "text screen"); fclose(lf); } }
@@ -818,6 +854,7 @@ int main(int argc, char **argv) {
     if (nvoice < 1) nvoice = 1;
     if (nvoice > 62) nvoice = 62;
     if (autoport) { base = sam_find(); if (!base) { printf("No SAM9407 found at 300h..340h (read-only search for the idle status B0h).\nIs the EWS64 in the PC and set up (TerraTec init tool)? Another port: ITPLAY - <port in hex>\n"); return 1; } }
+    gbase = base;
     int nocard = base == 0;          /* port 0: no card access (UI test without hardware) */
     if (!nocard && !sam_probe(base)) { printf("No SAM9407 at port %X: the bus is empty there.\nIs the EWS64 in the PC and set up (TerraTec init tool)? Another port: ITPLAY - <port in hex>\n", base); return 1; }
     if (!nocard && sam_init(base)) { printf("SAM9407 does not answer at port %X (run the init tool first)\n", base); return 1; }

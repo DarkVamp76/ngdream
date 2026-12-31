@@ -9,7 +9,7 @@ SAM       = src/sam9407.c
 
 all: build/PORTSCAN.EXE build/GFXDEMO.EXE build/ITPLAY.EXE build/SAMCAL.EXE build/SAMRAW.EXE build/GLIDETST.EXE build/GLIDEINI.EXE
 
-GFX       = src/gfx_glide.c src/le.c src/flat.c src/flat_thunk.S
+GFX       = src/gfx_glide.c src/ews3d.c src/le.c src/flat.c src/flat_thunk.S
 
 build/ITPLAY.EXE: src/itplay.c src/stubs.c src/gfx.h $(SAM) $(CORE) $(GFX) | build
 	$(DJGPP_CC) $(CFLAGS) -o $@ src/itplay.c src/stubs.c $(SAM) $(CORE) $(GFX) -lm

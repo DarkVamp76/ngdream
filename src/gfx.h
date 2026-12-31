@@ -24,6 +24,11 @@ void        gfx_grad(int x, int y, int w, int h, uint32_t rgb_top, int a_top, ui
 void        gfx_rrect(int x, int y, int w, int h, int r, uint32_t rgb_top, int a_top, uint32_t rgb_bot, int a_bot);                   /* rounded corners (radius r <= 12), vertical gradient */
 void        gfx_glow(int cx, int cy, int r, uint32_t rgb, int a);
 void        gfx_line(float x0, float y0, float x1, float y1, uint32_t rgb, int a);                  /* one pixel wide */
+void        gfx_photo_load(int id, const uint16_t *rgb565_256x128);     /* id 0/1: a picture for gfx_ptri (the texture memory of the card) */
+void        gfx_tri(const float *x, const float *y, uint32_t rgb);                                  /* one opaque flat triangle */
+void        gfx_photo_begin(int id);                                                                 /* textured triangles: gfx_ptri between begin and end */
+void        gfx_ptri(const float *x, const float *y, const float *oow, const float *s, const float *t, int shade);   /* s 0..255, t 0..127, shade 0..255 modulates; oow = 1/w for the perspective */
+void        gfx_photo_end(void);
 int         gfx_text(int x, int y, double scale, uint32_t rgb, int a, const char *s);   /* 8x16 BIOS font scaled; returns the width */
 int         gfx_text_w(double scale, const char *s);                                                                    /* soft round glow (additive) */
 #else
@@ -43,6 +48,11 @@ static inline void gfx_rect_a(int x, int y, int w, int h, uint32_t c, int a) { (
 static inline void gfx_grad(int x, int y, int w, int h, uint32_t c, int a, uint32_t d, int b) { (void)x; (void)y; (void)w; (void)h; (void)c; (void)a; (void)d; (void)b; }
 static inline void gfx_rrect(int x, int y, int w, int h, int r, uint32_t c, int a, uint32_t d, int b) { (void)x; (void)y; (void)w; (void)h; (void)r; (void)c; (void)a; (void)d; (void)b; }
 static inline void gfx_line(float a, float b, float c, float d, uint32_t e, int f) { (void)a; (void)b; (void)c; (void)d; (void)e; (void)f; }
+static inline void gfx_photo_load(int i, const uint16_t *p) { (void)i; (void)p; }
+static inline void gfx_tri(const float *x, const float *y, uint32_t c) { (void)x; (void)y; (void)c; }
+static inline void gfx_photo_begin(int i) { (void)i; }
+static inline void gfx_ptri(const float *x, const float *y, const float *o, const float *s, const float *t, int sh) { (void)x; (void)y; (void)o; (void)s; (void)t; (void)sh; }
+static inline void gfx_photo_end(void) {}
 static inline int gfx_text(int x, int y, double sc, uint32_t c, int a, const char *s) { (void)x; (void)y; (void)sc; (void)c; (void)a; (void)s; return 0; }
 static inline int gfx_text_w(double sc, const char *s) { (void)sc; (void)s; return 0; }
 static inline void gfx_glow(int x, int y, int r, uint32_t c, int a) { (void)x; (void)y; (void)r; (void)c; (void)a; }
