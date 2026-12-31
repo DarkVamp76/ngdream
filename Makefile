@@ -1,0 +1,28 @@
+# DOS player for the Terratec EWS64S (Dream SAM9407). Cross build with DJGPP on Linux.
+#   make                  -> build/ITPLAY.EXE, SAMCAL.EXE, SAMRAW.EXE
+#   make mock             -> native test build with a fake card (see tools/mock)
+# DJGPP: https://github.com/andrewwutw/build-djgpp (set DJGPP_CC if it is not in PATH)
+DJGPP_CC ?= i586-pc-msdosdjgpp-gcc
+CFLAGS   ?= -O2 -march=k6 -w -Icore
+CORE      = core/it_load.c core/it_unpack.c core/it_replay.c core/period.c
+SAM       = src/sam9407.c
+
+all: build/ITPLAY.EXE build/SAMCAL.EXE build/SAMRAW.EXE
+
+build/ITPLAY.EXE: src/itplay.c src/stubs.c $(SAM) $(CORE) | build
+	$(DJGPP_CC) $(CFLAGS) -o $@ src/itplay.c src/stubs.c $(SAM) $(CORE) -lm
+build/SAMCAL.EXE: src/samcal.c $(SAM) | build
+	$(DJGPP_CC) $(CFLAGS) -o $@ src/samcal.c $(SAM)
+build/SAMRAW.EXE: src/samraw.c $(SAM) | build
+	$(DJGPP_CC) $(CFLAGS) -o $@ src/samraw.c $(SAM)
+build:
+	mkdir -p build
+
+# native build against a fake card: checks every card command (addresses, parameters, start order) without hardware
+mock: | build
+	gcc -O1 -g -w -DMAXTICKS=3000 -Itools/mock -Isrc -Icore -o build/itplay_mock src/itplay.c tools/mock/mocksam.c src/stubs.c $(CORE) -lm
+	@echo "run: MOCKKEYS=q build/itplay_mock file.it 320 55 0.5"
+
+clean:
+	rm -rf build
+.PHONY: all mock clean
