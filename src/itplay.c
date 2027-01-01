@@ -130,8 +130,9 @@ static int upload(uint32_t *total_words) {
         progress(i, song->nsmp, (unsigned long)((a - 0x100000) * 2 / 1024));
     }
     if (tp) {                                  /* TFMX: a short buffer per voice for the tick in which a voice goes from its running segment into its loop (see tf_voice) */
-        a = (a + BANKW - 1) & ~(BANKW - 1); vb_base = a; a += 8 * VBW;
-        if (a > MEMEND) return -1;
+        /* the buffers must lie in the bank of the sample file: a running voice is not moved to another bank (not tested on the card, so not done) */
+        vb_base = 0;
+        if ((a & (BANKW - 1)) != 0 && (a & (BANKW - 1)) + 8 * VBW <= BANKW && a + 8 * VBW <= MEMEND) { vb_base = a; a += 8 * VBW; }
     }
     *total_words = a - 0x100000;
     return 0;
@@ -182,7 +183,7 @@ static int configure(int sl, const ITHwVoice *h, Slot *s) {
             || sam_voice_aux(v, 0, 0) || sam_voice_pitch(v, pitchof(h->step)) || sam_voice_start(v)) return -1;
         s->vol = vol; s->ml[side] = ml; s->mr[side] = mr;
     }
-    s->pitch = pitchof(h->step);
+    s->pitch = pitchof(h->step); s->vb = 0;
     s->smp = h->smp; s->gen = h->gen; s->ls = h->ls; s->le = h->le; s->loop = h->loop; s->pp = h->pingpong;
     (void)sl;
     return 0;
@@ -242,6 +243,7 @@ static int tf_voice(int i, const ITHwVoice *h, Slot *s, int newv) {
     if (getenv("TFVB") && atoi(getenv("TFVB")) == 0) return 0;
 #endif
     const SmpMem *mm = &mem[h->smp - song->smp]; const int8_t *blob = (const int8_t *)h->smp->data; uint32_t blen = h->smp->len;
+    if (!vb_base) return 0;
     uint32_t LS, LE; tfp_hw_loop(tp, i, &LS, &LE);
     int fresh = newv || s->gen != h->gen || s->smp != h->smp || s->loop != h->loop;
     uint32_t sp = (uint32_t)h->pos; int have_cp = 0;
@@ -257,6 +259,7 @@ static int tf_voice(int i, const ITHwVoice *h, Slot *s, int newv) {
     int B = h->loop && (h->ls != LS || h->le != LE);
     double travel = h->step * tf_tl;
     int wrap = B && (double)sp + travel + 1.0 >= (double)h->le;
+    if (wrap && (h->le > sp ? h->le - sp : 0) + (uint32_t)(travel * 2.0) + 64 > VBW) wrap = 0;      /* too long for the buffer: the normal path */
     if (!wrap) {
         if (!s->vb) return 0;                         /* nothing special: the normal path */
         uint32_t st = sp < h->le ? sp : (h->le > 0 ? h->le - 1 : 0);     /* hand the voice back to the sample file */
@@ -266,7 +269,7 @@ static int tf_voice(int i, const ITHwVoice *h, Slot *s, int newv) {
     }
     uint32_t n1 = h->le > sp ? h->le - sp : 0, L = LE > LS ? LE - LS : 1;
     uint32_t cover = (uint32_t)(travel * 2.0) + 64, total = n1 + cover;
-    if (total > VBW || !blen) return 0;
+    if (!blen) return 0;
     static uint16_t tmp[8192];
     for (uint32_t k = 0; k < total; k++) { uint32_t idx = k < n1 ? sp + k : LS + (k - n1) % L; if (idx >= blen) idx = blen - 1; tmp[k] = (uint16_t)((int16_t)(blob[idx] * 256)); }
     uint32_t vb = vb_base + (uint32_t)i * VBW, lp = total >= 8 ? total - 8 : 0;
