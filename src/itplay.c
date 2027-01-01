@@ -1,8 +1,8 @@
 /* IT player for DOS on the Terratec EWS64S (Dream SAM9407): the ngPlayer IT engine runs the tick logic,
  * the card mixes the voices in hardware. GPL-3.0-or-later.
  *
- *   ITPLAY                       everything automatic: file browser, card at 320h, 55 voices, gain 0.5, graphics if GLIDE2X.OVL is found
- *   ITPLAY [file.it | -] [port=320] [voices=55] [gain=0.5] [text | glide[=path\GLIDE2X.OVL]]     (optional overrides; no file or '-': file browser)
+ *   NGDREAM                       everything automatic: file browser, card at 320h, 55 voices, gain 0.5, graphics if GLIDE2X.OVL is found
+ *   NGDREAM [file.it | -] [port=320] [voices=55] [gain=0.5] [text | glide[=path\GLIDE2X.OVL]]     (optional overrides; no file or '-': file browser)
  *   Graphics: with GLIDE2X.OVL in the current directory or next to the program (or glide=path) the play screen is drawn on a 3dfx card; 'text' forces the text screen.
  *
  * ESC quits. The card must have been initialised with the TerraTec init tool, effects off (see the project notes). */
@@ -765,7 +765,7 @@ static void t_keys(int top) {
 static void draw_play(const char *name, double elapsed) {
     int o, p, r; itp_pos(pl, &o, &p, &r); double tn = now();
     cls(ATTR(C_GREY, C_BLACK));
-    fillrow(0, ATTR(C_WHITE, C_BLUE)); textf(1, 0, ATTR(C_WHITE, C_BLUE), "ITPLAY  %s", song->title[0] ? song->title : name);
+    fillrow(0, ATTR(C_WHITE, C_BLUE)); textf(1, 0, ATTR(C_WHITE, C_BLUE), "ngDream  %s", song->title[0] ? song->title : name);
     textf(SW - 24, 0, ATTR(C_LCYAN, C_BLUE), "SAM9407  %d/%d voices", used_now, nvoice);
     textf(1, 1, ATTR(C_GREY, C_BLACK), "%s", name);
     textf(1, 2, ATTR(C_WHITE, C_BLACK), "Order %3d/%d   Pattern %3d   Row %3d   Tempo %3d   Time %d:%02d   Gain %.2f", o, song->nord, p, r, itp_hw_tempo(pl), (int)elapsed / 60, (int)elapsed % 60, gain);
@@ -935,7 +935,7 @@ static int browse(char *out, int outsz) {                   /* 1 = file chosen, 
         int vis = SH - 5;
         if (sel < top) top = sel; if (sel >= top + vis) top = sel - vis + 1;
         cls(ATTR(C_GREY, C_BLACK));
-        fillrow(0, ATTR(C_WHITE, C_BLUE)); text(1, 0, ATTR(C_WHITE, C_BLUE), "ITPLAY - Impulse Tracker player for the EWS64S", -1);
+        fillrow(0, ATTR(C_WHITE, C_BLUE)); text(1, 0, ATTR(C_WHITE, C_BLUE), "ngDream - tracker player for the EWS64S (SAM9407)", -1);
         textf(1, 2, ATTR(C_YELLOW, C_BLACK), "%s", cwd);
         for (int i = 0; i < vis && top + i < nents; i++) {
             Ent *e = &ents[top + i]; int a = (top + i == sel) ? ATTR(C_BLACK, C_GREY) : e->isdir ? ATTR(C_LCYAN, C_BLACK) : ATTR(C_WHITE, C_BLACK);
@@ -974,10 +974,10 @@ int main(int argc, char **argv) {
     if (argc > 5) { if (!strcmp(argv[5], "text")) gfx_mode = 2; else if (!strncmp(argv[5], "glide", 5)) { gfx_mode = 1; if (argv[5][5] == '=') gfx_ovl = argv[5] + 6; else if (argc > 6) gfx_ovl = argv[6]; } }   /* glide=path or: glide path */
     if (nvoice < 1) nvoice = 1;
     if (nvoice > 62) nvoice = 62;
-    if (autoport) { base = sam_find(); if (!base) { printf("No SAM9407 found at 300h..340h (read-only search for the idle status B0h).\nIs the EWS64 in the PC and set up (TerraTec init tool)? Another port: ITPLAY - <port in hex>\n"); return 1; } }
+    if (autoport) { base = sam_find(); if (!base) { printf("No SAM9407 found at 300h..340h (read-only search for the idle status B0h).\nIs the EWS64 in the PC and set up (TerraTec init tool)? Another port: NGDREAM - <port in hex>\n"); return 1; } }
     gbase = base;
     int nocard = base == 0;          /* port 0: no card access (UI test without hardware) */
-    if (!nocard && !sam_probe(base)) { printf("No SAM9407 at port %X: the bus is empty there.\nIs the EWS64 in the PC and set up (TerraTec init tool)? Another port: ITPLAY - <port in hex>\n", base); return 1; }
+    if (!nocard && !sam_probe(base)) { printf("No SAM9407 at port %X: the bus is empty there.\nIs the EWS64 in the PC and set up (TerraTec init tool)? Another port: NGDREAM - <port in hex>\n", base); return 1; }
     if (!nocard && sam_init(base)) { printf("SAM9407 does not answer at port %X (run the init tool first)\n", base); return 1; }
     for (int v = nvoice - 1; v >= 0 && !nocard; v--) { if (sam_voice_open(v)) { printf("voice open failed\n"); return 1; } freev[nfree++] = v; }
     for (int i = 0; i < NSLOT; i++) slot[i].hw[0] = slot[i].hw[1] = -1;

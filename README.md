@@ -1,6 +1,6 @@
-# ngplayer-dos
+# ngDream (repo ngplayer-dos)
 
-An Impulse Tracker (`.IT`) player for **DOS** that mixes in **hardware on the Terratec EWS64S** (Dream SAM9407 chip).
+**ngDream** is a tracker player for **DOS** (Impulse Tracker `.IT` so far; MOD, S3M and XM are planned) that mixes in **hardware on the Terratec EWS64S** (Dream SAM9407 chip).
 The module logic (patterns, effects, envelopes, NNA, filters) is the [ngPlayer](https://github.com/DarkVamp76/ngplayer) IT engine; instead of mixing in software,
 it drives the card's wave voices. The CPU of the test machine is a 400 MHz AMD K6-3.
 
@@ -27,7 +27,7 @@ Status: runs on a real EWS64S, sounds good (tested with 64-channel modules, ster
 ## Usage
 
 ```
-ITPLAY [file.it | -] [port=320] [voices=55] [gain=0.5]
+NGDREAM [file.it | -] [port=320] [voices=55] [gain=0.5]
 ```
 
 `-` (or no file) opens the browser. `port` is the SAM9407 base port in hex (320 on the EWS64S; 330 is the second MPU-401). Port `0` skips all card access (UI test, e.g. in DOSBox).
@@ -40,7 +40,7 @@ c:\ews64s\64sinit.exe F V M C:\NET\DOSMOD.TTM
 ```
 
 Sending effect-configuration commands at runtime silences the card's output until the next init, so the player does not do that.
-A 32-bit DOS extender is needed: put `CWSDPMI.EXE` ([delorie.com](http://www.delorie.com/djgpp/)) next to `ITPLAY.EXE`.
+A 32-bit DOS extender is needed: put `CWSDPMI.EXE` ([delorie.com](http://www.delorie.com/djgpp/)) next to `NGDREAM.EXE`.
 
 ## Build
 

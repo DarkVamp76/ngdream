@@ -1,5 +1,5 @@
 # DOS player for the Terratec EWS64S (Dream SAM9407). Cross build with DJGPP on Linux.
-#   make                  -> build/ITPLAY.EXE, SAMCAL.EXE, SAMRAW.EXE
+#   make                  -> build/NGDREAM.EXE, SAMCAL.EXE, SAMRAW.EXE
 #   make mock             -> native test build with a fake card (see tools/mock)
 # DJGPP: https://github.com/andrewwutw/build-djgpp (set DJGPP_CC if it is not in PATH)
 DJGPP_CC ?= i586-pc-msdosdjgpp-gcc
@@ -7,11 +7,11 @@ CFLAGS   ?= -O2 -march=k6 -w -Icore
 CORE      = core/it_load.c core/it_unpack.c core/it_replay.c core/period.c
 SAM       = src/sam9407.c
 
-all: build/PORTSCAN.EXE build/GFXDEMO.EXE build/ITPLAY.EXE build/SAMCAL.EXE build/SAMRAW.EXE build/GLIDETST.EXE build/GLIDEINI.EXE
+all: build/PORTSCAN.EXE build/GFXDEMO.EXE build/NGDREAM.EXE build/SAMCAL.EXE build/SAMRAW.EXE build/GLIDETST.EXE build/GLIDEINI.EXE
 
 GFX       = src/gfx_glide.c src/ews3d.c src/le.c src/flat.c src/flat_thunk.S
 
-build/ITPLAY.EXE: src/itplay.c src/stubs.c src/gfx.h $(SAM) $(CORE) $(GFX) | build
+build/NGDREAM.EXE: src/itplay.c src/stubs.c src/gfx.h $(SAM) $(CORE) $(GFX) | build
 	$(DJGPP_CC) $(CFLAGS) -o $@ src/itplay.c src/stubs.c $(SAM) $(CORE) $(GFX) -lm
 build/SAMCAL.EXE: src/samcal.c $(SAM) | build
 	$(DJGPP_CC) $(CFLAGS) -o $@ src/samcal.c $(SAM)
