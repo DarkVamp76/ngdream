@@ -1008,7 +1008,9 @@ static void song_free(void) {
     pl = NULL; song = NULL;
 }
 static int ismod(const char *path) { size_t l = strlen(path); return l > 4 && (!strcasecmp(path + l - 4, ".mod") || !strcasecmp(path + l - 4, ".nst")); }
+static int play_ended;     /* the last song ended by itself (not ESC, not an error): the next one of the folder follows */
 static int play_song(const char *path, const char *name) {      /* 0 = ok, 1 = card error */
+    play_ended = 0;
     FILE *f = fopen(path, "rb"); if (!f) { message("cannot open the file"); return 0; }
     fseek(f, 0, SEEK_END); long n = ftell(f); fseek(f, 0, SEEK_SET);
     uint8_t *buf = malloc(n); if (!buf || fread(buf, 1, n, f) != (size_t)n) { fclose(f); free(buf); message("read error"); return 0; } fclose(f);
@@ -1091,7 +1093,7 @@ static int play_song(const char *path, const char *name) {      /* 0 = ok, 1 = c
     }
     scfont_restore();     song_free(); free(mem); mem = NULL;
     if (fail) { message("card command timeout - run the init tool again"); return 1; }
-    (void)ended;
+    play_ended = ended && now() - t0 > 1.0;
     return 0;
 }
 
@@ -1194,20 +1196,20 @@ static void setup_screen(void) {
         }
     }
 }
+static int bsel, btop;                                  /* the browser selection, kept between calls: after a song the browser stands where it was */
 static int browse(char *out, int outsz) {                   /* 1 = file chosen, 0 = quit */
-    static int sel, top;                                   /* kept between calls: after a song the browser stands where it was */
     readdir_all();
-    if (sel >= nents) sel = nents ? nents - 1 : 0;
-    if (top > sel) top = sel;
+    if (bsel >= nents) bsel = nents ? nents - 1 : 0;
+    if (btop > bsel) btop = bsel;
     while (1) {
         char cwd[200]; if (!getcwd(cwd, sizeof cwd)) strcpy(cwd, "?");
         int vis = SH - 5;
-        if (sel < top) top = sel; if (sel >= top + vis) top = sel - vis + 1;
+        if (bsel < btop) btop = bsel; if (bsel >= btop + vis) btop = bsel - vis + 1;
         cls(ATTR(C_GREY, C_BLACK));
         fillrow(0, ATTR(C_WHITE, C_BLUE)); text(1, 0, ATTR(C_WHITE, C_BLUE), "ngDream - tracker player for the EWS64S (SAM9407)", -1);
         textf(1, 2, ATTR(C_YELLOW, C_BLACK), "%s", cwd);
-        for (int i = 0; i < vis && top + i < nents; i++) {
-            Ent *e = &ents[top + i]; int a = (top + i == sel) ? ATTR(C_BLACK, C_GREY) : e->isdir ? ATTR(C_LCYAN, C_BLACK) : ATTR(C_WHITE, C_BLACK);
+        for (int i = 0; i < vis && btop + i < nents; i++) {
+            Ent *e = &ents[btop + i]; int a = (btop + i == bsel) ? ATTR(C_BLACK, C_GREY) : e->isdir ? ATTR(C_LCYAN, C_BLACK) : ATTR(C_WHITE, C_BLACK);
             for (int x = 1; x < 48; x++) put(x, 4 + i, ' ', a);
             text(2, 4 + i, a, e->name, 27);
             if (e->isdir) text(30, 4 + i, a, "<DIR>", -1); else { textf(30, 4 + i, a, "%9ld", e->size); if (e->nch) textf(41, 4 + i, a, "%2d ch", e->nch); }
@@ -1217,23 +1219,30 @@ static int browse(char *out, int outsz) {                   /* 1 = file chosen, 
         show();
         int k = getkey();
         if (k == K_Escape) return 0;
-        else if (k == K_Up) { if (sel > 0) sel--; }
-        else if (k == K_Down) { if (sel < nents - 1) sel++; }
-        else if (k == K_PageUp) { sel -= vis; if (sel < 0) sel = 0; }
-        else if (k == K_PageDown) { sel += vis; if (sel > nents - 1) sel = nents - 1; if (sel < 0) sel = 0; }
-        else if (k == K_Home) sel = 0;
-        else if (k == K_End) sel = nents ? nents - 1 : 0;
+        else if (k == K_Up) { if (bsel > 0) bsel--; }
+        else if (k == K_Down) { if (bsel < nents - 1) bsel++; }
+        else if (k == K_PageUp) { bsel -= vis; if (bsel < 0) bsel = 0; }
+        else if (k == K_PageDown) { bsel += vis; if (bsel > nents - 1) bsel = nents - 1; if (bsel < 0) bsel = 0; }
+        else if (k == K_Home) bsel = 0;
+        else if (k == K_End) bsel = nents ? nents - 1 : 0;
         else if (k == 's' || k == 'S') setup_screen();
-        else if (k == K_Tab) { drive_next(); readdir_all(); sel = top = 0; }
-        else if (k == K_BackSpace) { if (!chdir("..")) { readdir_all(); sel = top = 0; } }
+        else if (k == K_Tab) { drive_next(); readdir_all(); bsel = btop = 0; }
+        else if (k == K_BackSpace) { if (!chdir("..")) { readdir_all(); bsel = btop = 0; } }
         else if (k == K_Return && nents) {
-            Ent *e = &ents[sel];
-            if (e->isdir) { if (!chdir(e->name)) { readdir_all(); sel = top = 0; } }
+            Ent *e = &ents[bsel];
+            if (e->isdir) { if (!chdir(e->name)) { readdir_all(); bsel = btop = 0; } }
             else { if (!getcwd(out, outsz)) continue; size_t l = strlen(out); if (l && out[l - 1] != '/' && out[l - 1] != '\\') strncat(out, "/", outsz - l - 1); strncat(out, e->name, outsz - strlen(out) - 1); return 1; }
         }
     }
 }
 
+static int next_in_dir(char *out, int outsz) {      /* the next file of the folder (after the last one the first again); 0 = none */
+    for (int n = 1; n <= nents; n++) {
+        int i = (bsel + n) % nents; if (ents[i].isdir) continue; bsel = i;
+        if (!getcwd(out, outsz)) return 0; size_t l = strlen(out); if (l && out[l - 1] != '/' && out[l - 1] != '\\') strncat(out, "/", outsz - l - 1); strncat(out, ents[i].name, outsz - strlen(out) - 1); return 1;
+    }
+    return 0;
+}
 int main(int argc, char **argv) {
     const char *file = argc > 1 && strcmp(argv[1], "-") ? argv[1] : NULL;
     int base = argc > 2 ? (int)strtol(argv[2], 0, 16) : 0;          /* 0 = look for the card (read only); port 0 given explicitly = no card (UI test) */
@@ -1255,12 +1264,23 @@ int main(int argc, char **argv) {
     for (int i = 0; i < NSLOT; i++) slot[i].hw[0] = slot[i].hw[1] = -1;
     textmode3(1);
     int rc = 0;
-    if (file) rc = play_song(file, file);
-    else {
+    if (file) {
+        char path[260]; int chain = 0;
+        { const char *sl = strrchr(file, '\\'), *sl2 = strrchr(file, '/'); if (sl2 > sl) sl = sl2;
+          char dir[260]; const char *fn = sl ? sl + 1 : file;
+          if (!sl || ((size_t)(sl - file) < sizeof dir && (memcpy(dir, file, sl - file), dir[sl - file] = 0, !chdir(sl == file ? "/" : dir)))) {
+              readdir_all(); for (int i = 0; i < nents; i++) if (!ents[i].isdir && !strcasecmp(ents[i].name, fn)) { bsel = i; chain = 1; break; } } }
+        rc = play_song(file, file);
+        while (!rc && chain && play_ended && next_in_dir(path, sizeof path)) { const char *nm = strrchr(path, '/'); nm = nm ? nm + 1 : path; rc = play_song(path, nm); }
+    } else {
         char path[260];
         while (browse(path, sizeof path)) {
-            const char *nm = strrchr(path, '/'); nm = nm ? nm + 1 : path;
-            if (play_song(path, nm)) { rc = 1; break; }
+            for (;;) {
+                const char *nm = strrchr(path, '/'); nm = nm ? nm + 1 : path;
+                if (play_song(path, nm)) { rc = 1; break; }
+                if (!play_ended || !next_in_dir(path, sizeof path)) break;      /* a song ended by itself: the next one of the folder */
+            }
+            if (rc) break;
         }
     }
     for (int v = 0; v < nvoice && !nocard; v++) { sam_voice_stop(v); sam_voice_close(v & 0x7F); }
