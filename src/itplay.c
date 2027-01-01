@@ -273,7 +273,7 @@ static int text_get(int x, int y) { return x >= 0 && x < SW && y >= 0 && y < SH 
 /* ---- setup, kept in NGDREAM.CFG next to the program: text mode (0x0 = the largest one the card has), the view a song starts in (text mode / 3dfx), graphics on or off ---- */
 static void setup_screen(void);
 static int scfont, scfont_ch, sp_idx[8][8];        /* scope font: 1 = loaded, -1 = not possible on this BIOS */
-static int cfg_cols, cfg_rows, cfg_vt, cfg_vg, cfg_goff; static char cfg_path[300] = "NGDREAM.CFG";
+static int cfg_cols, cfg_rows, cfg_vt, cfg_vg, cfg_goff, rep_mode, rep_dirty;   /* rep_mode (key R): 0 = play once, 1 = then the next song of the folder, 2 = this song again and again */ static char cfg_path[300] = "NGDREAM.CFG";
 static void cfg_load(const char *exe) {
     const char *sl = exe ? strrchr(exe, '/') : NULL; const char *bs = exe ? strrchr(exe, '\\') : NULL; if (bs > sl) sl = bs;
     if (sl) { size_t n = (size_t)(sl - exe) + 1; if (n < sizeof cfg_path - 12) { memcpy(cfg_path, exe, n); strcpy(cfg_path + n, "NGDREAM.CFG"); } }
@@ -283,10 +283,11 @@ static void cfg_load(const char *exe) {
         else if (sscanf(ln, "view_text=%d", &a) == 1 && a >= 0 && a <= 4) cfg_vt = a;
         else if (sscanf(ln, "view_3dfx=%d", &a) == 1 && a >= 0 && a <= 7) cfg_vg = a;
         else if (sscanf(ln, "graphics=%d", &a) == 1) cfg_goff = a ? 1 : 0;
+        else if (sscanf(ln, "repeat=%d", &a) == 1 && a >= 0 && a <= 2) rep_mode = a;
     }
     fclose(f);
 }
-static void cfg_save(void) { FILE *f = fopen(cfg_path, "w"); if (!f) return; fprintf(f, "textmode=%dx%d\nview_text=%d\nview_3dfx=%d\ngraphics=%d\n", cfg_cols, cfg_rows, cfg_vt, cfg_vg, cfg_goff); fclose(f); }
+static void cfg_save(void) { FILE *f = fopen(cfg_path, "w"); if (!f) return; fprintf(f, "textmode=%dx%d\nview_text=%d\nview_3dfx=%d\ngraphics=%d\nrepeat=%d\n", cfg_cols, cfg_rows, cfg_vt, cfg_vg, cfg_goff, rep_mode); fclose(f); }
 static void text(int x, int y, int attr, const char *s, int maxw) { for (int i = 0; s[i] && (maxw < 0 || i < maxw); i++) put(x + i, y, (unsigned char)s[i], attr); }
 static void textf(int x, int y, int attr, const char *fmt, ...) __attribute__((format(printf, 4, 5)));
 #include <stdarg.h>
@@ -680,10 +681,10 @@ static void view_mixer(int stage) {
 }
 static void view_keys(void) {
     static const char *const K[][2] = { { "F1 .. F8", "switch the view" }, { "Left / Right", "previous / next order" }, { "PgUp / PgDn", "pattern view: other channels" }, { "+ / -", "gain" },
-                                       { "g / G", "gamma darker / lighter" }, { "F10", "back to the text screen" }, { "ESC", "stop and back to the file list" } };
+                                       { "g / G", "gamma darker / lighter" }, { "F10", "back to the text screen" }, { "R", "repeat: once / next song / this song" }, { "ESC", "stop and back to the file list" } };
     for (unsigned i = 0; i < sizeof K / sizeof *K; i++) { gfx_text(24, V_TOP + (int)i * 20, 1.0, 0xDCE2F5, 255, K[i][0]); gfx_text(24 + 16 * 8, V_TOP + (int)i * 20, 1.0, 0x8594BD, 255, K[i][1]); }
-    gfx_text(24, V_TOP + 150, 1.0, 0x4D5980, 255, "Levels follow the waveform of the samples (peak of the next 13 ms);");
-    gfx_text(24, V_TOP + 170, 1.0, 0x4D5980, 255, "the notes and effects come from the pattern of the song.");
+    gfx_text(24, V_TOP + 170, 1.0, 0x4D5980, 255, "Levels follow the waveform of the samples (peak of the next 13 ms);");
+    gfx_text(24, V_TOP + 190, 1.0, 0x4D5980, 255, "the notes and effects come from the pattern of the song.");
 }
 static void view_soon(void) {
     char b[80]; snprintf(b, sizeof b, "%s - not built yet", VIEWNAME[gview]);
@@ -711,6 +712,7 @@ static void draw_play_stage(int stage) {
         int pw = song->nord > 0 ? (int)(592.0 * (o + 1) / song->nord) : 0;
         if (pw > 4) { gfx_rrect(24, 70, pw, 6, 3, PAL_VC[0], 230, PAL_VC[1], 230); gfx_glow(24 + pw, 73, 14, PAL_VC[1], 200); }
         gfx_text(24, 82, 0.75, 0x4D5980, 255, gview == 0 ? "CHANNELS" : gview == 1 ? "PATTERN" : gview == 2 ? "SONG" : gview == 3 ? "KEYS" : VIEWNAME[gview]);
+        { static const char *const RN[3] = { "R: PLAY ONCE", "R: THEN NEXT SONG", "R: REPEAT THIS SONG" }; gfx_text(616 - gfx_text_w(0.75, RN[rep_mode]), 82, 0.75, rep_mode ? 0x6BE07A : 0x4D5980, 255, RN[rep_mode]); }
         /* the view bar at the bottom */
         int x = 24;
         for (int v = 0; v < 8; v++) {
@@ -954,7 +956,7 @@ static void t_song(int top, int bot, double now_t) {
 }
 static void t_keys(int top) {
     static const char *const K[][2] = { { "F1 .. F4", "channels / pattern / song / keys" }, { "Left / Right", "previous / next order" }, { "PgUp / PgDn", "pattern view: other channels" }, { "+ / -", "gain" },
-                                       { "M", "text mode: the next size (80x25 .. VESA text modes of the card)" }, { "ESC", "stop and back to the file list" } };
+                                       { "M", "text mode: the next size (80x25 .. VESA text modes of the card)" }, { "R", "repeat: once / next song / this song" }, { "ESC", "stop and back to the file list" } };
     for (unsigned i = 0; i < sizeof K / sizeof *K; i++) { text(2, top + (int)i, ATTR(C_WHITE, C_BLACK), K[i][0], -1); text(18, top + (int)i, ATTR(C_GREY, C_BLACK), K[i][1], -1); }
 }
 static void draw_play(const char *name, double elapsed) {
@@ -963,6 +965,7 @@ static void draw_play(const char *name, double elapsed) {
     fillrow(0, ATTR(C_WHITE, C_BLUE)); textf(1, 0, ATTR(C_WHITE, C_BLUE), "ngDream  %s", song->title[0] ? song->title : name);
     textf(SW - 24, 0, ATTR(C_LCYAN, C_BLUE), "SAM9407  %d/%d voices", used_now, nvoice);
     textf(1, 1, ATTR(C_GREY, C_BLACK), "%s", name);
+    { static const char *const RN[3] = { "R: play once", "R: then next song", "R: repeat this song" }; textf(SW - 21, 1, ATTR(rep_mode ? C_LGREEN : C_DGREY, C_BLACK), "%s", RN[rep_mode]); }
     textf(1, 2, ATTR(C_WHITE, C_BLACK), "Order %3d/%d   Pattern %3d   Row %3d   Tempo %3d   Time %d:%02d   Gain %.2f", o, song->nord, p, r, eng_tempo(), (int)elapsed / 60, (int)elapsed % 60, gain);
     { int bw = SW - 2, fill = song->nord > 0 ? (int)((double)bw * (o + 1) / song->nord + 0.5) : 0;
       for (int k = 0; k < bw; k++) put(1 + k, 3, k < fill ? 0xDC : 0xFA, ATTR(k < fill ? C_LCYAN : C_DGREY, C_BLACK)); }
@@ -1008,7 +1011,9 @@ static void song_free(void) {
     pl = NULL; song = NULL;
 }
 static int ismod(const char *path) { size_t l = strlen(path); return l > 4 && (!strcasecmp(path + l - 4, ".mod") || !strcasecmp(path + l - 4, ".nst")); }
+static int play_ended;     /* the last song ended by itself (not ESC, not an error): the next one of the folder follows */
 static int play_song(const char *path, const char *name) {      /* 0 = ok, 1 = card error */
+    play_ended = 0;
     FILE *f = fopen(path, "rb"); if (!f) { message("cannot open the file"); return 0; }
     fseek(f, 0, SEEK_END); long n = ftell(f); fseek(f, 0, SEEK_SET);
     uint8_t *buf = malloc(n); if (!buf || fread(buf, 1, n, f) != (size_t)n) { fclose(f); free(buf); message("read error"); return 0; } fclose(f);
@@ -1059,7 +1064,7 @@ static int play_song(const char *path, const char *name) {      /* 0 = ok, 1 = c
 #define STALL(what) do { double n_ = now(); if (n_ - sl > 0.1) stall_log(what, n_ - sl, n_ - t0); sl = n_; } while (0)
     while (1) {
         STALL("wait loop / end of the previous pass");
-        if (kbhit()) { int k = getkey(); if (k == K_Escape) break; if (!gmode && (k == 'm' || k == 'M')) textmode_next(); if (!gmode && (k == 's' || k == 'S')) { setup_screen(); t = now(); lastshow = 0; } if (k == K_F10 && (gmode || g_avail)) { gfx_toggle(); t = now(); lastshow = 0; } if (k == K_Right) eng_seek(1); if (k == K_Left) eng_seek(-1); if (k >= K_F1 && k <= K_F8 && (gmode || k <= K_F1 + 4)) { gview = k - K_F1; gst = -1; } if (k == K_PageDown) pv_ch0 += gmode ? PV_N : tv_n; if (k == K_PageUp) pv_ch0 -= gmode ? PV_N : tv_n; if (gmode && k == 'g') gamma_set(ggamma - 0.1); if (gmode && k == 'G') gamma_set(ggamma + 0.1); if (k == '+' || k == '=') gain *= 1.12; if (k == '-') gain /= 1.12; if (gain > 3) gain = 3; if (gain < 0.05) gain = 0.05; }
+        if (kbhit()) { int k = getkey(); if (k == K_Escape) break; if (!gmode && (k == 'm' || k == 'M')) textmode_next(); if (!gmode && (k == 's' || k == 'S')) { setup_screen(); t = now(); lastshow = 0; } if (k == 'r' || k == 'R') { rep_mode = (rep_mode + 1) % 3; rep_dirty = 1; } if (k == K_F10 && (gmode || g_avail)) { gfx_toggle(); t = now(); lastshow = 0; } if (k == K_Right) eng_seek(1); if (k == K_Left) eng_seek(-1); if (k >= K_F1 && k <= K_F8 && (gmode || k <= K_F1 + 4)) { gview = k - K_F1; gst = -1; } if (k == K_PageDown) pv_ch0 += gmode ? PV_N : tv_n; if (k == K_PageUp) pv_ch0 -= gmode ? PV_N : tv_n; if (gmode && k == 'g') gamma_set(ggamma - 0.1); if (gmode && k == 'G') gamma_set(ggamma + 0.1); if (k == '+' || k == '=') gain *= 1.12; if (k == '-') gain /= 1.12; if (gain > 3) gain = 3; if (gain < 0.05) gain = 0.05; }
         sl = now();
         double tk0 = now();
         if (!eng_tick()) { ended = 1; break; }
@@ -1091,7 +1096,8 @@ static int play_song(const char *path, const char *name) {      /* 0 = ok, 1 = c
     }
     scfont_restore();     song_free(); free(mem); mem = NULL;
     if (fail) { message("card command timeout - run the init tool again"); return 1; }
-    (void)ended;
+    play_ended = ended && now() - t0 > 1.0;
+    if (rep_dirty) { cfg_save(); rep_dirty = 0; }
     return 0;
 }
 
@@ -1194,20 +1200,20 @@ static void setup_screen(void) {
         }
     }
 }
+static int bsel, btop;                                  /* the browser selection, kept between calls: after a song the browser stands where it was */
 static int browse(char *out, int outsz) {                   /* 1 = file chosen, 0 = quit */
-    static int sel, top;                                   /* kept between calls: after a song the browser stands where it was */
     readdir_all();
-    if (sel >= nents) sel = nents ? nents - 1 : 0;
-    if (top > sel) top = sel;
+    if (bsel >= nents) bsel = nents ? nents - 1 : 0;
+    if (btop > bsel) btop = bsel;
     while (1) {
         char cwd[200]; if (!getcwd(cwd, sizeof cwd)) strcpy(cwd, "?");
         int vis = SH - 5;
-        if (sel < top) top = sel; if (sel >= top + vis) top = sel - vis + 1;
+        if (bsel < btop) btop = bsel; if (bsel >= btop + vis) btop = bsel - vis + 1;
         cls(ATTR(C_GREY, C_BLACK));
         fillrow(0, ATTR(C_WHITE, C_BLUE)); text(1, 0, ATTR(C_WHITE, C_BLUE), "ngDream - tracker player for the EWS64S (SAM9407)", -1);
         textf(1, 2, ATTR(C_YELLOW, C_BLACK), "%s", cwd);
-        for (int i = 0; i < vis && top + i < nents; i++) {
-            Ent *e = &ents[top + i]; int a = (top + i == sel) ? ATTR(C_BLACK, C_GREY) : e->isdir ? ATTR(C_LCYAN, C_BLACK) : ATTR(C_WHITE, C_BLACK);
+        for (int i = 0; i < vis && btop + i < nents; i++) {
+            Ent *e = &ents[btop + i]; int a = (btop + i == bsel) ? ATTR(C_BLACK, C_GREY) : e->isdir ? ATTR(C_LCYAN, C_BLACK) : ATTR(C_WHITE, C_BLACK);
             for (int x = 1; x < 48; x++) put(x, 4 + i, ' ', a);
             text(2, 4 + i, a, e->name, 27);
             if (e->isdir) text(30, 4 + i, a, "<DIR>", -1); else { textf(30, 4 + i, a, "%9ld", e->size); if (e->nch) textf(41, 4 + i, a, "%2d ch", e->nch); }
@@ -1217,23 +1223,30 @@ static int browse(char *out, int outsz) {                   /* 1 = file chosen, 
         show();
         int k = getkey();
         if (k == K_Escape) return 0;
-        else if (k == K_Up) { if (sel > 0) sel--; }
-        else if (k == K_Down) { if (sel < nents - 1) sel++; }
-        else if (k == K_PageUp) { sel -= vis; if (sel < 0) sel = 0; }
-        else if (k == K_PageDown) { sel += vis; if (sel > nents - 1) sel = nents - 1; if (sel < 0) sel = 0; }
-        else if (k == K_Home) sel = 0;
-        else if (k == K_End) sel = nents ? nents - 1 : 0;
+        else if (k == K_Up) { if (bsel > 0) bsel--; }
+        else if (k == K_Down) { if (bsel < nents - 1) bsel++; }
+        else if (k == K_PageUp) { bsel -= vis; if (bsel < 0) bsel = 0; }
+        else if (k == K_PageDown) { bsel += vis; if (bsel > nents - 1) bsel = nents - 1; if (bsel < 0) bsel = 0; }
+        else if (k == K_Home) bsel = 0;
+        else if (k == K_End) bsel = nents ? nents - 1 : 0;
         else if (k == 's' || k == 'S') setup_screen();
-        else if (k == K_Tab) { drive_next(); readdir_all(); sel = top = 0; }
-        else if (k == K_BackSpace) { if (!chdir("..")) { readdir_all(); sel = top = 0; } }
+        else if (k == K_Tab) { drive_next(); readdir_all(); bsel = btop = 0; }
+        else if (k == K_BackSpace) { if (!chdir("..")) { readdir_all(); bsel = btop = 0; } }
         else if (k == K_Return && nents) {
-            Ent *e = &ents[sel];
-            if (e->isdir) { if (!chdir(e->name)) { readdir_all(); sel = top = 0; } }
+            Ent *e = &ents[bsel];
+            if (e->isdir) { if (!chdir(e->name)) { readdir_all(); bsel = btop = 0; } }
             else { if (!getcwd(out, outsz)) continue; size_t l = strlen(out); if (l && out[l - 1] != '/' && out[l - 1] != '\\') strncat(out, "/", outsz - l - 1); strncat(out, e->name, outsz - strlen(out) - 1); return 1; }
         }
     }
 }
 
+static int next_in_dir(char *out, int outsz) {      /* the next file of the folder (after the last one the first again); 0 = none */
+    for (int n = 1; n <= nents; n++) {
+        int i = (bsel + n) % nents; if (ents[i].isdir) continue; bsel = i;
+        if (!getcwd(out, outsz)) return 0; size_t l = strlen(out); if (l && out[l - 1] != '/' && out[l - 1] != '\\') strncat(out, "/", outsz - l - 1); strncat(out, ents[i].name, outsz - strlen(out) - 1); return 1;
+    }
+    return 0;
+}
 int main(int argc, char **argv) {
     const char *file = argc > 1 && strcmp(argv[1], "-") ? argv[1] : NULL;
     int base = argc > 2 ? (int)strtol(argv[2], 0, 16) : 0;          /* 0 = look for the card (read only); port 0 given explicitly = no card (UI test) */
@@ -1255,12 +1268,31 @@ int main(int argc, char **argv) {
     for (int i = 0; i < NSLOT; i++) slot[i].hw[0] = slot[i].hw[1] = -1;
     textmode3(1);
     int rc = 0;
-    if (file) rc = play_song(file, file);
-    else {
+    if (file) {
+        char path[260]; int chain = 0; snprintf(path, sizeof path, "%s", file);
+        { const char *sl = strrchr(file, '\\'), *sl2 = strrchr(file, '/'); if (sl2 > sl) sl = sl2;
+          char dir[260]; const char *fn = sl ? sl + 1 : file;
+          if (!sl || ((size_t)(sl - file) < sizeof dir && (memcpy(dir, file, sl - file), dir[sl - file] = 0, !chdir(sl == file ? "/" : dir)))) {
+              readdir_all(); for (int i = 0; i < nents; i++) if (!ents[i].isdir && !strcasecmp(ents[i].name, fn)) { bsel = i; chain = 1; break; } } }
+        for (int first = 1;; first = 0) {
+            const char *nm = first ? file : strrchr(path, '/'); if (!first) nm = nm ? nm + 1 : path;
+            rc = play_song(path, nm); if (rc || !play_ended) break;
+            if (rep_mode == 2) continue;                                              /* this song again */
+            if (rep_mode == 1 && chain && next_in_dir(path, sizeof path)) continue;   /* the next one of the folder */
+            break;
+        }
+    } else {
         char path[260];
         while (browse(path, sizeof path)) {
-            const char *nm = strrchr(path, '/'); nm = nm ? nm + 1 : path;
-            if (play_song(path, nm)) { rc = 1; break; }
+            for (;;) {
+                const char *nm = strrchr(path, '/'); nm = nm ? nm + 1 : path;
+                if (play_song(path, nm)) { rc = 1; break; }
+                if (!play_ended) break;
+                if (rep_mode == 2) continue;                                          /* this song again */
+                if (rep_mode == 1 && next_in_dir(path, sizeof path)) continue;        /* the next one of the folder */
+                break;
+            }
+            if (rc) break;
         }
     }
     for (int v = 0; v < nvoice && !nocard; v++) { sam_voice_stop(v); sam_voice_close(v & 0x7F); }
