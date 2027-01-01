@@ -269,6 +269,22 @@ enum { C_BLACK, C_BLUE, C_GREEN, C_CYAN, C_RED, C_MAGENTA, C_BROWN, C_GREY, C_DG
 
 static void cls(int attr) { for (int i = 0; i < SW * SH; i++) scr[i] = (uint16_t)(attr << 8 | ' '); }
 static void put(int x, int y, int ch, int attr) { if (x >= 0 && x < SW && y >= 0 && y < SH) scr[y * SW + x] = (uint16_t)(attr << 8 | (ch & 255)); }
+static int text_get(int x, int y) { return x >= 0 && x < SW && y >= 0 && y < SH ? scr[y * SW + x] & 255 : 0; }
+/* ---- setup, kept in NGDREAM.CFG next to the program: text mode (0x0 = the largest one the card has), the view a song starts in (text mode / 3dfx), graphics on or off ---- */
+static int cfg_cols, cfg_rows, cfg_vt, cfg_vg, cfg_goff; static char cfg_path[300] = "NGDREAM.CFG";
+static void cfg_load(const char *exe) {
+    const char *sl = exe ? strrchr(exe, '/') : NULL; const char *bs = exe ? strrchr(exe, '\\') : NULL; if (bs > sl) sl = bs;
+    if (sl) { size_t n = (size_t)(sl - exe) + 1; if (n < sizeof cfg_path - 12) { memcpy(cfg_path, exe, n); strcpy(cfg_path + n, "NGDREAM.CFG"); } }
+    FILE *f = fopen(cfg_path, "r"); if (!f) return; char ln[100];
+    while (fgets(ln, sizeof ln, f)) {
+        int a, b; if (sscanf(ln, "textmode=%dx%d", &a, &b) == 2) { cfg_cols = a; cfg_rows = b; }
+        else if (sscanf(ln, "view_text=%d", &a) == 1 && a >= 0 && a <= 4) cfg_vt = a;
+        else if (sscanf(ln, "view_3dfx=%d", &a) == 1 && a >= 0 && a <= 7) cfg_vg = a;
+        else if (sscanf(ln, "graphics=%d", &a) == 1) cfg_goff = a ? 1 : 0;
+    }
+    fclose(f);
+}
+static void cfg_save(void) { FILE *f = fopen(cfg_path, "w"); if (!f) return; fprintf(f, "textmode=%dx%d\nview_text=%d\nview_3dfx=%d\ngraphics=%d\n", cfg_cols, cfg_rows, cfg_vt, cfg_vg, cfg_goff); fclose(f); }
 static void text(int x, int y, int attr, const char *s, int maxw) { for (int i = 0; s[i] && (maxw < 0 || i < maxw); i++) put(x + i, y, (unsigned char)s[i], attr); }
 static void textf(int x, int y, int attr, const char *fmt, ...) __attribute__((format(printf, 4, 5)));
 #include <stdarg.h>
@@ -309,6 +325,7 @@ static void tmodes_probe(void) {
     }
     for (int i = 0; i < ntm; i++) for (int j = i + 1; j < ntm; j++) if (tmodes[j].cols * tmodes[j].rows < tmodes[i].cols * tmodes[i].rows) { TMode t = tmodes[i]; tmodes[i] = tmodes[j]; tmodes[j] = t; }   /* small to large */
     tmi = ntm - 1;                                                           /* the largest one is the default */
+    if (cfg_cols) for (int i = 0; i < ntm; i++) if (tmodes[i].cols == cfg_cols && tmodes[i].rows == cfg_rows) tmi = i;      /* the mode from the setup */
 }
 static int textmode_set_id(int id) {
     __dpmi_regs r; memset(&r, 0, sizeof r);
@@ -706,8 +723,65 @@ static void gfx_slice(double deadline) {                /* draws until the deadl
 /* ---------------- the text mode interface: F1 channels, F2 pattern, F3 song, F4 keys; it uses the whole text mode (80x25 up to 132x60 and more) ---------------- */
 static const uint8_t TXFX[6] = { C_DGREY, C_YELLOW, C_LCYAN, C_LMAGENTA, C_LRED, C_LGREEN };     /* the colour of an effect class, like FXCOL of the graphics */
 static int tv_n = 6;                                  /* pattern view: channels shown (set by the drawing) */
+
+/* ---- spectrum: the card mixes, so the CPU has no output signal. We rebuild ~11.6 ms of the mix from the loudest voice of each channel (sample x gain, read at the voice's own pitch) and run an FFT over it. An approximation, not a measurement. ---- */
+#define SP_ON 0      /* the spectrum under the F1 bars: built, switched off until the scopes are done */
+#define SPN 512
+static double sp_re[SPN], sp_im[SPN], sp_val[128], sp_pk[128], sp_pkh[128];
+static void sp_fft(void) {
+    for (int i = 1, j = 0; i < SPN; i++) { int bit = SPN >> 1; for (; j & bit; bit >>= 1) j ^= bit; j ^= bit; if (i < j) { double t = sp_re[i]; sp_re[i] = sp_re[j]; sp_re[j] = t; } }
+    for (int len = 2; len <= SPN; len <<= 1) {
+        double ang = -6.283185307179586 / len, wr = cos(ang), wi = sin(ang);
+        for (int i = 0; i < SPN; i += len) { double cr = 1, ci = 0;
+            for (int k = 0; k < len / 2; k++) {
+                double ur = sp_re[i + k], ui = sp_im[i + k], vr = sp_re[i + k + len / 2] * cr - sp_im[i + k + len / 2] * ci, vi = sp_re[i + k + len / 2] * ci + sp_im[i + k + len / 2] * cr;
+                sp_re[i + k] = ur + vr; sp_im[i + k] = ui + vi; sp_re[i + k + len / 2] = ur - vr; sp_im[i + k + len / 2] = ui - vi;
+                double t = cr * wr - ci * wi; ci = cr * wi + ci * wr; cr = t; } }
+    }
+}
+static int sp_tick;
+static void sp_update(int nch, int nb) {             /* fills sp_val[0..nb-1] with 0..1 (log frequency 40 Hz .. 16 kHz, -66 .. -6 dB) */
+    memset(sp_re, 0, sizeof sp_re); memset(sp_im, 0, sizeof sp_im);
+    for (int ch = 0; ch < nch; ch++) {
+        const ITHwVoice *v = &scv[ch];
+        if (scgain[ch] < 1e-4 || !v->smp || !v->smp->data || v->smp->len < 2) continue;
+        double g = scgain[ch] * gain;
+        for (int j = 0; j < SPN; j++) sp_re[j] += smp_at(v, v->pos + j * v->step) * g;
+    }
+    for (int j = 0; j < SPN; j++) sp_re[j] *= 0.5 - 0.5 * cos(6.283185307179586 * j / (SPN - 1));     /* Hann window */
+    sp_fft();
+    double binhz = (double)RATE / SPN;
+    for (int b = 0; b < nb; b++) {
+        double f0 = 40.0 * pow(400.0, (double)b / nb), f1 = 40.0 * pow(400.0, (double)(b + 1) / nb), m = 0;
+        double x0 = f0 / binhz, x1 = f1 / binhz;
+        if (x1 - x0 < 1.0) { double xc = (x0 + x1) / 2; int i0 = (int)xc; if (i0 > SPN / 2 - 2) i0 = SPN / 2 - 2; double fr = xc - i0, a = hypot(sp_re[i0], sp_im[i0]), c = hypot(sp_re[i0 + 1], sp_im[i0 + 1]); m = a + (c - a) * fr; }
+        else for (int i = (int)x0; i <= (int)x1 && i < SPN / 2; i++) { double a = hypot(sp_re[i], sp_im[i]); if (a > m) m = a; }
+        m = m * 4.0 / SPN;                                  /* about the sine amplitude, Hann-corrected */
+        double db = m > 1e-9 ? 20.0 * log10(m) : -99.0;
+        double val = (db + 66.0) / 60.0; val = val < 0 ? 0 : val > 1 ? 1 : val;
+        if (val > sp_val[b]) sp_val[b] += (val - sp_val[b]) * 0.8; else sp_val[b] -= 0.05; if (sp_val[b] < 0) sp_val[b] = 0;
+        if (sp_val[b] >= sp_pk[b]) { sp_pk[b] = sp_val[b]; sp_pkh[b] = 12; } else if (sp_pkh[b] > 0) sp_pkh[b]--; else { sp_pk[b] -= 0.02; if (sp_pk[b] < sp_val[b]) sp_pk[b] = sp_val[b]; }
+    }
+}
+static void t_spectrum(int top, int h, int nch) {    /* h rows from top; half blocks give 2 levels per row */
+    int nb = (SW - 2) / 2; if (nb > 120) nb = 120; if (nb < 8) return;
+    if ((sp_tick++ & 1) == 0) sp_update(nch, nb);
+    int x0 = 1 + (SW - 2 - nb * 2) / 2, levels = h * 2;
+    for (int b = 0; b < nb; b++) {
+        int lv = (int)(sp_val[b] * levels + 0.5), pk = (int)(sp_pk[b] * levels + 0.5);
+        for (int r = 0; r < h; r++) {
+            int y = top + h - 1 - r, lo = r * 2, ch2 = 0x20, col = C_BLACK;
+            double q = (double)(r + 1) / h; col = q > 0.8 ? C_LRED : q > 0.55 ? C_YELLOW : C_LGREEN;
+            if (lv >= lo + 2) ch2 = 0xDB; else if (lv == lo + 1) ch2 = 0xDC;
+            if (ch2 == 0x20 && pk > 0 && (pk - 1) / 2 == r) { ch2 = (pk - 1) % 2 ? 0xDF : 0xDC; col = C_WHITE; }
+            for (int k = 0; k < 2; k++) put(x0 + b * 2 + k, y, ch2, ATTR(col, C_BLACK));
+        }
+    }
+}
 static void t_channels(int top, int bot, double now_t) {
     int nch = view_nch(), R = bot - top + 1;
+    int sph = SP_ON && R >= 30 ? (R / 3 > 16 ? 16 : R / 3) : 0;      /* rows of the spectrum at the bottom */
+    if (sph) { t_spectrum(bot - sph + 1, sph, nch); bot -= sph + 1; R = bot - top + 1; }
     int cols = (nch + R - 1) / R; if (cols < 1) cols = 1; if (cols > 4) cols = 4;
     int rows = (nch + cols - 1) / cols, colw = SW / cols;
     int panw = colw >= 50 ? 11 : colw >= 30 ? 7 : 0, notew = colw >= 36 ? 4 : 0, fxw = 0;
@@ -717,10 +791,8 @@ static void t_channels(int top, int bot, double now_t) {
         int cx = (ch / rows) * colw, cy = top + ch % rows;
         double L = chl[ch] * gain, Rr = chr_[ch] * gain, mx = L > Rr ? L : Rr;
         double db = mx > 1e-6 ? 20.0 * log10(mx) : -99.0;
-        if (db > lvl[ch]) lvl[ch] = db; else { lvl[ch] -= 1.5; if (lvl[ch] < -99) lvl[ch] = -99; if (db > lvl[ch]) lvl[ch] = db; }
-        if (L + Rr > 1e-6) { panpos[ch] = Rr / (L + Rr); panlive[ch] = 1; }
+        (void)db; double f = level_step(ch);                 /* the same level as the graphics: peak of the next 13 ms of the waveform, fast attack */
         textf(cx + 1, cy, ATTR(C_DGREY, C_BLACK), "%02d", ch + 1);
-        double f = (lvl[ch] + 50.0) / 44.0; f = f < 0 ? 0 : f > 1 ? 1 : f;
         int cells = (int)(f * barw + 0.5);
         for (int k = 0; k < barw; k++) {
             double q = (double)(k + 1) / barw; int col = q > 0.85 ? C_LRED : q > 0.62 ? C_YELLOW : C_LGREEN;
@@ -734,6 +806,35 @@ static void t_channels(int top, int bot, double now_t) {
         if (panw) {
             for (int k = 0; k < panw; k++) put(x + k, cy, k == panw / 2 ? 0xC5 : 0xC4, ATTR(C_DGREY, C_BLACK));
             if (panlive[ch]) { int m = (int)(panpos[ch] * (panw - 1) + 0.5); put(x + m, cy, 0xFE, ATTR(f > 0.02 ? C_LCYAN : C_DGREY, C_BLACK)); }
+        }
+    }
+}
+
+static void t_scopes(int top, int bot) {             /* F5 in the text mode: one tile per channel, the waveform of its loudest voice (like the graphics scopes), half blocks give 2 levels per row */
+    int nch = view_nch(), R = bot - top + 1, cols = 1; double best = 0;
+    for (int c = 1; c <= 8; c++) { int rws = (nch + c - 1) / c; double w = (double)SW / c, h = (double)R / rws * 2.0, q = w / 2.2 < h ? w / 2.2 : h; if (q > best) { best = q; cols = c; } }
+    int rows = (nch + cols - 1) / cols, cw = SW / cols, chh = R / rows;
+    static const uint8_t VC[3] = { C_LCYAN, C_LGREEN, C_LMAGENTA };
+    for (int ch = 0; ch < nch; ch++) {
+        int tx = (ch % cols) * cw, ty = top + (ch / cols) * chh, tw = cw - 1, th = chh; if (th > 1 && rows > 1) th--;
+        if (tw < 6 || th < 2) continue;
+        int mid = ty + th / 2;
+        for (int x = 0; x < tw; x++) put(tx + x, mid, 0xC4, ATTR(C_DGREY, C_BLACK));
+        textf(tx, ty, ATTR(C_DGREY, C_BLACK), "%02d", ch + 1);
+        const ITHwVoice *v = &scv[ch];
+        if (scgain[ch] < 1e-4 || !v->smp || !v->smp->data || v->smp->len < 2) continue;
+        double span = v->step * 700.0, g = scgain[ch] / 0.12; if (g > 1) g = 1;
+        double stp = span / 300.0; if (stp < 1) stp = 1; double start = v->pos;
+        for (double j = 0; j < 300; j++) { double idx = v->pos + j * stp; if (smp_at(v, idx - stp) < 0 && smp_at(v, idx) >= 0) { start = idx; break; } }
+        int lev = th * 2, c0 = lev / 2, prev = -1; double amp = (lev - 1) / 2.0;
+        uint8_t col = glv[ch] > 0.5 ? C_WHITE : VC[ch % 3];
+        for (int x = 0; x < tw; x++) {
+            int y = c0 - (int)floor(smp_at(v, start + span * x / (tw - 1)) * g * amp + 0.5); if (y < 0) y = 0; if (y > lev - 1) y = lev - 1;
+            int a = prev < 0 ? y : prev, b = y; if (a > b) { int t = a; a = b; b = t; }
+            for (int l = a; l <= b; l++) { int r = l / 2, ex = (int)text_get(tx + x, ty + r);
+                int ch2 = (l & 1) ? 0xDC : 0xDF; if (ex == 0xDC && ch2 == 0xDF) ch2 = 0xDB; else if (ex == 0xDF && ch2 == 0xDC) ch2 = 0xDB; else if (ex == 0xDB) ch2 = 0xDB;
+                put(tx + x, ty + r, ch2, ATTR(col, C_BLACK)); }
+            prev = y;
         }
     }
 }
@@ -796,10 +897,10 @@ static void draw_play(const char *name, double elapsed) {
     { int bw = SW - 2, fill = song->nord > 0 ? (int)((double)bw * (o + 1) / song->nord + 0.5) : 0;
       for (int k = 0; k < bw; k++) put(1 + k, 3, k < fill ? 0xDC : 0xFA, ATTR(k < fill ? C_LCYAN : C_DGREY, C_BLACK)); }
     int top = 5, bot = SH - 2;
-    switch (gview) { case 1: t_pattern(top, bot, p, r); break; case 2: t_song(top, bot, tn); break; case 3: t_keys(top); break; default: t_channels(top, bot, tn); break; }
+    switch (gview) { case 1: t_pattern(top, bot, p, r); break; case 2: t_song(top, bot, tn); break; case 3: t_keys(top); break; case 4: t_scopes(top, bot); break; default: t_channels(top, bot, tn); break; }
     fillrow(SH - 1, ATTR(C_BLACK, C_GREY));
-    { static const char *const T[4] = { "F1 Channels", "F2 Pattern", "F3 Song", "F4 Keys" }; int x = 1;
-      for (int v = 0; v < 4; v++) { int a = v == gview ? ATTR(C_WHITE, C_BLUE) : ATTR(C_BLACK, C_GREY); text(x, SH - 1, a, T[v], -1); x += (int)strlen(T[v]) + 2; }
+    { static const char *const T[5] = { "F1 Channels", "F2 Pattern", "F3 Song", "F4 Keys", "F5 Scopes" }; int x = 1;
+      for (int v = 0; v < 5; v++) { int a = v == gview ? ATTR(C_WHITE, C_BLUE) : ATTR(C_BLACK, C_GREY); text(x, SH - 1, a, T[v], -1); x += (int)strlen(T[v]) + 2; }
       textf(x + 2, SH - 1, ATTR(C_BLACK, C_GREY), "M mode %dx%d   ESC stop   Left/Right order   +/- gain", SW, SH); }
     show();
 }
@@ -871,10 +972,10 @@ static int play_song(const char *path, const char *name) {      /* 0 = ok, 1 = c
     }
     { FILE *lf = fopen("ITLOG.TXT", "a"); if (lf) { fprintf(lf, "---- %s  %d channels, %d orders, voices %d, %s\n", name, song->nch, song->nord, nvoice, gmode ? "3dfx graphics" : "text screen"); fclose(lf); } }
     lg_tick = lg_tickmax = lg_slice = lg_s0 = lg_ch = lg_wait = lg_framewall = lg_framemax = 0; lg_ticks = lg_s0n = lg_chn = lg_frames = lg_late = 0; lg_latemax = 0; lg_last = now();
-    gname = name; gplay_t0 = now(); gview = 0; pv_ch0 = 0; cu_o = cu_p = cu_r = -1; memset(ch_note, 0, sizeof ch_note); memset(ch_fx, 0, sizeof ch_fx); free(smp_t); smp_t = calloc(song->nsmp + 2, sizeof *smp_t);
+    gname = name; gplay_t0 = now(); gview = gmode ? cfg_vg : cfg_vt; pv_ch0 = 0; cu_o = cu_p = cu_r = -1; memset(ch_note, 0, sizeof ch_note); memset(ch_fx, 0, sizeof ch_fx); free(smp_t); smp_t = calloc(song->nsmp + 2, sizeof *smp_t);
     double t = now(), t0 = t, lastshow = 0; long ticks = 0; int ended = 0;
     while (1) {
-        if (kbhit()) { int k = getkey(); if (k == K_Escape) break; if (!gmode && (k == 'm' || k == 'M')) textmode_next(); if (k == K_Right) eng_seek(1); if (k == K_Left) eng_seek(-1); if (k >= K_F1 && k <= K_F8 && (gmode || k <= K_F1 + 3)) { gview = k - K_F1; gst = -1; } if (k == K_PageDown) pv_ch0 += gmode ? PV_N : tv_n; if (k == K_PageUp) pv_ch0 -= gmode ? PV_N : tv_n; if (gmode && k == 'g') gamma_set(ggamma - 0.1); if (gmode && k == 'G') gamma_set(ggamma + 0.1); if (k == '+' || k == '=') gain *= 1.12; if (k == '-') gain /= 1.12; if (gain > 3) gain = 3; if (gain < 0.05) gain = 0.05; }
+        if (kbhit()) { int k = getkey(); if (k == K_Escape) break; if (!gmode && (k == 'm' || k == 'M')) textmode_next(); if (k == K_Right) eng_seek(1); if (k == K_Left) eng_seek(-1); if (k >= K_F1 && k <= K_F8 && (gmode || k <= K_F1 + 4)) { gview = k - K_F1; gst = -1; } if (k == K_PageDown) pv_ch0 += gmode ? PV_N : tv_n; if (k == K_PageUp) pv_ch0 -= gmode ? PV_N : tv_n; if (gmode && k == 'g') gamma_set(ggamma - 0.1); if (gmode && k == 'G') gamma_set(ggamma + 0.1); if (k == '+' || k == '=') gain *= 1.12; if (k == '-') gain /= 1.12; if (gain > 3) gain = 3; if (gain < 0.05) gain = 0.05; }
         double tk0 = now();
         if (!eng_tick()) { ended = 1; break; }
         if (tick_voices()) break;
@@ -889,7 +990,7 @@ static int play_song(const char *path, const char *name) {      /* 0 = ok, 1 = c
         double w = now();
         { double c = w - tk0; lg_tick += c; if (c > lg_tickmax) lg_tickmax = c; lg_ticks++; if (w - t > 0.005) { lg_late++; if (w - t > lg_latemax) lg_latemax = w - t; } if (w - lg_last >= 1.0) lg_write(w - t0, tempo); }
         if (w - t > 0.005) { glate++; if (w - t > glate_max) glate_max = w - t; }       /* the tick is late: statistics */
-        if (!gmode && w - lastshow > 0.04) { draw_play(name, w - t0); lastshow = w; }
+        if (!gmode && w - lastshow > 0.02) { gdt = 0.5; draw_play(name, w - t0); lastshow = w; }
         { double wa = now(); while (now() < t && !kbhit()) { if (gmode) { double w2 = now(); if (t - w2 > 0.0015) gfx_slice(t - 0.001); } } lg_wait += now() - wa; }
         if (w - t > 0.5) t = w;     /* running late: do not rush to catch up */
     }
@@ -967,6 +1068,43 @@ static void drive_next(void) {
     }
 }
 
+static void setup_screen(void) {
+    static const char *const VT[5] = { "F1 Channels", "F2 Pattern", "F3 Song", "F4 Keys", "F5 Scopes" };
+    static const char *const VG[8] = { "F1 Channels", "F2 Pattern", "F3 Song", "F4 Keys", "F5 Scopes", "", "", "F8 Mixer" };
+    int sel = 0;
+    while (1) {
+        char md[40];
+#ifdef __DJGPP__
+        tmodes_probe(); if (cfg_cols) snprintf(md, sizeof md, "%d x %d", cfg_cols, cfg_rows); else snprintf(md, sizeof md, "largest available (%d x %d)", tmodes[ntm - 1].cols, tmodes[ntm - 1].rows);
+#else
+        strcpy(md, "-");
+#endif
+        cls(ATTR(C_GREY, C_BLACK)); fillrow(0, ATTR(C_WHITE, C_BLUE)); text(1, 0, ATTR(C_WHITE, C_BLUE), "ngDream - setup", -1);
+        const char *lab[4] = { "Text mode", "Start view, text mode", "Start view, 3dfx graphics", "3dfx graphics" };
+        const char *val[4] = { md, VT[cfg_vt], VG[cfg_vg], cfg_goff ? "off (text screen only)" : "on, if GLIDE2X.OVL is found" };
+        for (int i = 0; i < 4; i++) { int a = i == sel ? ATTR(C_BLACK, C_GREY) : ATTR(C_WHITE, C_BLACK); for (int x = 2; x < 64; x++) put(x, 3 + i * 2, ' ', a); text(3, 3 + i * 2, a, lab[i], -1); text(32, 3 + i * 2, i == sel ? a : ATTR(C_LCYAN, C_BLACK), val[i], -1); }
+        text(2, 13, ATTR(C_DGREY, C_BLACK), "The text mode changes at once so you can see it. 'largest' picks the biggest", -1);
+        text(2, 14, ATTR(C_DGREY, C_BLACK), "mode your card offers. The setup is kept in NGDREAM.CFG next to the program.", -1);
+        fillrow(SH - 1, ATTR(C_BLACK, C_GREY)); text(1, SH - 1, ATTR(C_BLACK, C_GREY), "Up/Down item  Left/Right change  Enter or ESC save and back", -1);
+        show();
+        int k = getkey(), d = k == K_Left ? -1 : k == K_Right ? 1 : 0;
+        if (k == K_Escape || k == K_Return) { cfg_save(); return; }
+        if (k == K_Up) sel = (sel + 3) % 4; else if (k == K_Down) sel = (sel + 1) % 4;
+        else if (d) {
+            if (sel == 0) {
+#ifdef __DJGPP__
+                int n = ntm + 1, cur = 0; if (cfg_cols) for (int i = 0; i < ntm; i++) if (tmodes[i].cols == cfg_cols && tmodes[i].rows == cfg_rows) cur = i + 1;
+                cur = (cur + d + n) % n;
+                if (cur == 0) { cfg_cols = cfg_rows = 0; tmi = ntm - 1; } else { cfg_cols = tmodes[cur - 1].cols; cfg_rows = tmodes[cur - 1].rows; tmi = cur - 1; }
+                textmode3(1);
+#endif
+            }
+            else if (sel == 1) cfg_vt = (cfg_vt + d + 5) % 5;
+            else if (sel == 2) { do cfg_vg = (cfg_vg + d + 8) % 8; while (!VG[cfg_vg][0]); }
+            else cfg_goff = !cfg_goff;
+        }
+    }
+}
 static int browse(char *out, int outsz) {                   /* 1 = file chosen, 0 = quit */
     static int sel, top;                                   /* kept between calls: after a song the browser stands where it was */
     readdir_all();
@@ -986,7 +1124,7 @@ static int browse(char *out, int outsz) {                   /* 1 = file chosen, 
             if (e->isdir) text(30, 4 + i, a, "<DIR>", -1); else { textf(30, 4 + i, a, "%9ld", e->size); if (e->nch) textf(41, 4 + i, a, "%2d ch", e->nch); }
         }
         if (!nents) text(2, 4, ATTR(C_DGREY, C_BLACK), "(no .IT .S3M .XM .MOD files here)", -1);
-        fillrow(SH - 1, ATTR(C_BLACK, C_GREY)); text(1, SH - 1, ATTR(C_BLACK, C_GREY), "Up/Down/PgUp/PgDn  Enter play/open  Backspace up  Tab drive  ESC quit", -1);
+        fillrow(SH - 1, ATTR(C_BLACK, C_GREY)); text(1, SH - 1, ATTR(C_BLACK, C_GREY), "Up/Down/PgUp/PgDn  Enter play/open  Backspace up  Tab drive  S setup  ESC quit", -1);
         show();
         int k = getkey();
         if (k == K_Escape) return 0;
@@ -996,6 +1134,7 @@ static int browse(char *out, int outsz) {                   /* 1 = file chosen, 
         else if (k == K_PageDown) { sel += vis; if (sel > nents - 1) sel = nents - 1; if (sel < 0) sel = 0; }
         else if (k == K_Home) sel = 0;
         else if (k == K_End) sel = nents ? nents - 1 : 0;
+        else if (k == 's' || k == 'S') setup_screen();
         else if (k == K_Tab) { drive_next(); readdir_all(); sel = top = 0; }
         else if (k == K_BackSpace) { if (!chdir("..")) { readdir_all(); sel = top = 0; } }
         else if (k == K_Return && nents) {
@@ -1012,8 +1151,9 @@ int main(int argc, char **argv) {
     int autoport = argc <= 2;
     if (argc > 3) nvoice = atoi(argv[3]);
     if (argc > 4) gain = atof(argv[4]);
-    gfx_set_exe(argv[0]);
+    gfx_set_exe(argv[0]); cfg_load(argv[0]);
     if (argc > 5) { if (!strcmp(argv[5], "text")) gfx_mode = 2; else if (!strncmp(argv[5], "glide", 5)) { gfx_mode = 1; if (argv[5][5] == '=') gfx_ovl = argv[5] + 6; else if (argc > 6) gfx_ovl = argv[6]; } }   /* glide=path or: glide path */
+    if (gfx_mode == 0 && cfg_goff) gfx_mode = 2;
     if (nvoice < 1) nvoice = 1;
     if (nvoice > 62) nvoice = 62;
     if (autoport) { base = sam_find(); if (!base) { printf("No SAM9407 found at 300h..340h (read-only search for the idle status B0h).\nIs the EWS64 in the PC and set up (TerraTec init tool)? Another port: NGDREAM - <port in hex>\n"); return 1; } }
