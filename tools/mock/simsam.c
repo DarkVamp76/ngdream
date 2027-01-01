@@ -10,7 +10,7 @@
 #include "sam9407.h"
 #define MEMW 0x1100000u
 typedef struct { int open, cross, started, vol, ml, mr, pitch; uint32_t st, ls, le; double pos; } VV;
-static VV v[64]; static uint16_t *mem; static long ncmd, nstart, nlive; static int16_t *out; static size_t nout, capout;
+static VV v[64]; static uint16_t *mem; static long ncmd, nstart, nlive, nbank; static int16_t *out; static size_t nout, capout;
 static double jit_acc; static unsigned rs = 12345;
 static void ensure(void) { if (!mem) mem = calloc(MEMW + 64, 2); }
 int sam_init(int b){ensure();return 0;} int sam_probe(int b){return 1;} int sam_find(void){return 0x320;} int sam_ctl(int c){return 0;} int sam_dat(int d){return 0;} int sam_get(void){return 0;} void sam_drain(void){}
@@ -19,7 +19,7 @@ int sam_rd(uint32_t a, uint16_t *d, int n){ ensure(); memcpy(d, mem + a, (size_t
 int sam_voice_open(int vn){ int c = (vn & 0x80) != 0; vn &= 0x7F; v[vn].open = 1; v[vn].cross = c; return 0; }
 int sam_voice_close(int vn){ vn &= 0x7F; memset(&v[vn], 0, sizeof v[vn]); return 0; }
 int sam_voice_stop(int vn){ ncmd++; v[vn].started = 0; return 0; }
-int sam_voice_mem(int vn, int f, uint32_t s, uint32_t l, uint32_t e){ ncmd++; v[vn].st = s; v[vn].ls = l; v[vn].le = e; if (v[vn].started) { v[vn].pos = s; nlive++; } return 0; }
+int sam_voice_mem(int vn, int f, uint32_t s, uint32_t l, uint32_t e){ ncmd++; if (v[vn].started) { if ((s >> 18) != (v[vn].st >> 18)) nbank++; } v[vn].st = s; v[vn].ls = l; v[vn].le = e; if (v[vn].started) { if ((s >> 18) != (v[vn].st >> 18) || (l >> 18) != (s >> 18) || (e - 1 >> 18) != (s >> 18)) nbank++; v[vn].pos = s; nlive++; } return 0; }
 int sam_voice_vol(int vn, int x){ ncmd++; v[vn].vol = x; return 0; }
 int sam_voice_main(int vn, int r, int l){ ncmd++; v[vn].mr = r; v[vn].ml = l; return 0; }
 int sam_voice_aux(int vn, int r, int l){ ncmd++; return 0; }
@@ -45,7 +45,7 @@ void sim_advance(int n){
     }
 }
 __attribute__((destructor)) static void fin(void){
-    fprintf(stderr, "sim: %ld commands, %ld starts, %ld live VOI_MEM\n", ncmd, nstart, nlive);
+    fprintf(stderr, "sim: %ld commands, %ld starts, %ld live VOI_MEM, %ld of them change the bank\n", ncmd, nstart, nlive, nbank);
     const char *fn = getenv("SIMWAV"); if (!fn || !out) return;
     FILE *f = fopen(fn, "wb"); if (!f) return;
     uint32_t dl = (uint32_t)(nout * 2), rate = 44100, br = rate * 4, rl = 36 + dl; uint16_t fmt = 1, ch = 2, ba = 4, bits = 16; uint32_t sixteen = 16;
