@@ -27,10 +27,12 @@ Status: runs on a real EWS64S, sounds good (tested with 64-channel modules, ster
 ## Usage
 
 ```
-NGDREAM [file.it | -] [port=320] [voices=55] [gain=0.5]
+NGDREAM <port>                      e.g. NGDREAM 320: the browser, the card at that port
+NGDREAM                             looks for the card itself (ports 300h..340h, read only)
+NGDREAM [file | -] [port] [voices=55] [gain=0.5] [text | glide[=path]]
 ```
 
-`-` (or no file) opens the browser. `port` is the SAM9407 base port in hex (320 on the EWS64S; 330 is the second MPU-401). Port `0` skips all card access (UI test, e.g. in DOSBox).
+`port` is the SAM9407 base port in hex (320 on the EWS64S; 330 is the second MPU-401). The port alone is enough: voices, gain and the screen mode have defaults, and the setup (key `S`) keeps the rest. Port `0` or no port means the same: search the card. `nocard` in place of the port skips all card access (UI test, e.g. in DOSBox with the null-card build).
 `gain` scales every voice; lower it if the hardware mix clips.
 
 The card must be initialised by the TerraTec init tool first, with **all effects off** (reverb, chorus, echo, equalizer, surround), e.g. through a `.TTM` file:

@@ -9,6 +9,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <ctype.h>
 #include <math.h>
 #include <conio.h>
 #include <time.h>
@@ -1269,10 +1270,19 @@ static int next_in_dir(char *out, int outsz) {      /* the next file of the fold
     }
     return 0;
 }
+static int is_port_arg(const char *a) {      /* 2 to 4 hex digits that are not the name of a file: NGDREAM 320 */
+    size_t l = strlen(a); if (l < 2 || l > 4) return 0;
+    for (size_t i = 0; i < l; i++) if (!isxdigit((unsigned char)a[i])) return 0;
+    FILE *f = fopen(a, "rb"); if (f) { fclose(f); return 0; }
+    return 1;
+}
 int main(int argc, char **argv) {
+    static char *nv[12];     /* NGDREAM <port> [voices] [gain] [text|glide] is the short form: the port in the place of the file */
+    if (argc > 1 && argc < 11 && is_port_arg(argv[1])) { nv[0] = argv[0]; nv[1] = (char *)"-"; for (int i = 1; i < argc; i++) nv[i + 1] = argv[i]; argc++; argv = nv; }
     const char *file = argc > 1 && strcmp(argv[1], "-") ? argv[1] : NULL;
-    int base = argc > 2 ? (int)strtol(argv[2], 0, 16) : 0;          /* 0 = look for the card (read only); port 0 given explicitly = no card (UI test) */
-    int autoport = argc <= 2;
+    int nocard = argc > 2 && !strcasecmp(argv[2], "nocard");       /* no card access at all (UI test, e.g. in DOSBox) */
+    int base = argc > 2 && !nocard ? (int)strtol(argv[2], 0, 16) : 0;
+    int autoport = !nocard && base == 0;                           /* no port given, or port 0: look for the card (read only) */
     if (argc > 3) nvoice = atoi(argv[3]);
     if (argc > 4) gain = atof(argv[4]);
     gfx_set_exe(argv[0]); cfg_load(argv[0]);
@@ -1281,10 +1291,9 @@ int main(int argc, char **argv) {
     g_avail = gfx_available(gfx_ovl);
     if (nvoice < 1) nvoice = 1;
     if (nvoice > 62) nvoice = 62;
-    if (autoport) { base = sam_find(); if (!base) { printf("No SAM9407 found at 300h..340h (read-only search for the idle status B0h).\nIs the EWS64 in the PC and set up (TerraTec init tool)? Another port: NGDREAM - <port in hex>\n"); return 1; } }
+    if (autoport) { base = sam_find(); if (!base) { printf("No SAM9407 found at 300h..340h (read-only search for the idle status B0h).\nIs the EWS64 in the PC and set up (TerraTec init tool)? Another port: NGDREAM <port in hex>\n"); return 1; } }
     gbase = base;
-    int nocard = base == 0;          /* port 0: no card access (UI test without hardware) */
-    if (!nocard && !sam_probe(base)) { printf("No SAM9407 at port %X: the bus is empty there.\nIs the EWS64 in the PC and set up (TerraTec init tool)? Another port: NGDREAM - <port in hex>\n", base); return 1; }
+    if (!nocard && !sam_probe(base)) { printf("No SAM9407 at port %X: the bus is empty there.\nIs the EWS64 in the PC and set up (TerraTec init tool)? Another port: NGDREAM <port in hex>\n", base); return 1; }
     if (!nocard && sam_init(base)) { printf("SAM9407 does not answer at port %X (run the init tool first)\n", base); return 1; }
     for (int v = nvoice - 1; v >= 0 && !nocard; v--) { if (sam_voice_open(v)) { printf("voice open failed\n"); return 1; } freev[nfree++] = v; }
     for (int i = 0; i < NSLOT; i++) slot[i].hw[0] = slot[i].hw[1] = -1;
