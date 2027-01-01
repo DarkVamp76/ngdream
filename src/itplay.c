@@ -37,7 +37,7 @@ typedef struct { uint32_t base, baser; int up; } SmpMem;          /* word addres
 
 typedef struct {                  /* what the card voice of an engine slot was last told */
     int hw[2];                    /* card voices (-1 = none); [1] only for stereo samples */
-    const ITSmp *smp; unsigned gen; double exp; uint32_t ls, le; int loop, pp; double prev; int vb; uint32_t vb_sp, vb_n1, vb_ls, vb_l;
+    const ITSmp *smp; unsigned gen; double exp; uint32_t ls, le; int loop, pp; double prev; int vb, vb_reg; uint32_t vb_sp, vb_n1, vb_ls, vb_l;
     int vol, ml[2], mr[2], pitch;
 } Slot;
 
@@ -46,7 +46,8 @@ static ITSong *song; static ITPlayer *pl; static SmpMem *mem;
  * (for an XSong the adapter of xadapt.c). */
 static XSong *xs; static XPlayer *xp;
 /* TFMX (Amiga, two files: mdat + smpl): tp is the engine, `song` holds the whole sample file as one sample (see tf_build_song); there is no pattern display yet. */
-static TfmxSong *ts; static TfmxPlayer *tp; static double tfacc; static int tf_idx[32], tf_n, tf_cur; static int tf_mode = 2;   /* tf_mode (key L): what a card voice does when its loop changes: 0 hold, 1 restart, 2 live (new loop points without stopping the voice) */
+static TfmxSong *ts; static TfmxPlayer *tp; static double tfacc; static int tf_idx[32], tf_n, tf_cur; static int tf_vb = 1, tf_lat = 1;   /* keys B / K: the voice buffers, the bus time compensation (on / off, to compare by ear) */
+static int tf_mode = 2;   /* tf_mode (key L): what a card voice does when its loop changes: 0 hold, 1 restart, 2 live (new loop points without stopping the voice) */
 int xplay_pos(const XPlayer *p, int *ord, int *row);
 void ngp_it_tables_init(void);
 static int eng_tick(void) { return tp ? tfp_hw_tick(tp) : xp ? xplay_hw_tick(xp) : itp_hw_tick(pl); }
@@ -134,7 +135,7 @@ static int upload(uint32_t *total_words) {
     if (tp) {                                  /* TFMX: a short buffer per voice for the tick in which a voice goes from its running segment into its loop (see tf_voice) */
         /* the buffers must lie in the bank of the sample file: a running voice is not moved to another bank (not tested on the card, so not done) */
         vb_base = 0;
-        if ((a & (BANKW - 1)) != 0 && (a & (BANKW - 1)) + 8 * VBW <= BANKW && a + 8 * VBW <= MEMEND) { vb_base = a; a += 8 * VBW; }
+        if ((a & (BANKW - 1)) != 0 && (a & (BANKW - 1)) + 16 * VBW <= BANKW && a + 16 * VBW <= MEMEND) { vb_base = a; a += 16 * VBW; }      /* two buffers per voice: the new one is written while the voice still plays the old one */
     }
     *total_words = a - 0x100000;
     return 0;
@@ -239,6 +240,7 @@ static void record_exp(void) {      /* after the engine moved the positions on: 
 /* The voice position read from the card is old when the new start is set: GET_POS, (for the buffer) WRT_MEM and VOI_MEM take time on the bus and the voice plays on.
  * Without making up for that every live update sets the voice back by some samples, 50 to 275 times a second. tf_memt / tf_wrt are running averages of the real durations. */
 static uint32_t tf_later(uint32_t pos, const ITHwVoice *h, double extra) {
+    if (!tf_lat) return pos;
 #ifdef SIMCARD
     if (getenv("TFLAT") && !atoi(getenv("TFLAT"))) return pos;
 #endif
@@ -268,7 +270,7 @@ static int tf_voice(int i, const ITHwVoice *h, Slot *s, int newv) {
         uint32_t cp;
         if (!sam_voice_pos(s->hw[0], &cp)) {
             tf_tread = TFCLOCK();
-            if (s->vb && cp >= vb_base + (uint32_t)i * VBW && cp < vb_base + (uint32_t)(i + 1) * VBW) { uint32_t q = cp - (vb_base + (uint32_t)i * VBW); sp = q < s->vb_n1 ? s->vb_sp + q : s->vb_ls + (q - s->vb_n1) % s->vb_l; have_cp = 1; }
+            if (s->vb && cp >= vb_base + (uint32_t)(i * 2 + s->vb_reg) * VBW && cp < vb_base + (uint32_t)(i * 2 + s->vb_reg + 1) * VBW) { uint32_t q = cp - (vb_base + (uint32_t)(i * 2 + s->vb_reg) * VBW); sp = q < s->vb_n1 ? s->vb_sp + q : s->vb_ls + (q - s->vb_n1) % s->vb_l; have_cp = 1; }
             else if (!s->vb && cp >= mm->base && cp < mm->base + blen) { sp = cp - mm->base; have_cp = 1; }
         }
     }
@@ -276,7 +278,7 @@ static int tf_voice(int i, const ITHwVoice *h, Slot *s, int newv) {
     if (sp >= blen) sp = blen ? blen - 1 : 0;
     int B = h->loop && (h->ls != LS || h->le != LE);
     double travel = h->step * tf_tl;
-    int wrap = B && (double)sp + travel + 1.0 >= (double)h->le;
+    int wrap = tf_vb && B && (double)sp + travel + 1.0 >= (double)h->le;
     if (wrap && (h->le > sp ? h->le - sp : 0) + (uint32_t)(travel * 2.0) + 64 > VBW) wrap = 0;      /* too long for the buffer: the normal path */
     if (!wrap) {
         if (!s->vb) return 0;                         /* nothing special: the normal path */
@@ -292,7 +294,8 @@ static int tf_voice(int i, const ITHwVoice *h, Slot *s, int newv) {
     if (!blen) return 0;
     static uint16_t tmp[8192];
     for (uint32_t k = 0; k < total; k++) { uint32_t idx = k < n1 ? sp + k : LS + (k - n1) % L; if (idx >= blen) idx = blen - 1; tmp[k] = (uint16_t)((int16_t)(blob[idx] * 256)); }
-    uint32_t vb = vb_base + (uint32_t)i * VBW, lp = total >= 8 ? total - 8 : 0;
+    int nreg = s->vb && !fresh ? 1 - s->vb_reg : 0;
+    uint32_t vb = vb_base + (uint32_t)(i * 2 + nreg) * VBW, lp = total >= 8 ? total - 8 : 0;
     { double t0 = TFCLOCK(); if (sam_wr(vb, tmp, (int)total)) return -1; double d = TFCLOCK() - t0; if (d > 0 && d < 0.05 && total > 64) tf_wrt = tf_wrt * 0.9 + (d / total) * 0.1; }
     if (fresh) {
         int vol, ml, mr; gains(h, &vol, &ml, &mr, 0, 0);
@@ -303,7 +306,7 @@ static int tf_voice(int i, const ITHwVoice *h, Slot *s, int newv) {
         if (tf_mem(s->hw[0], vb, vb + lp, vb + total)) return -1;
         if (update(h, s)) return -1;
     }
-    s->vb = 1; s->vb_sp = sp; s->vb_n1 = n1; s->vb_ls = LS; s->vb_l = L;
+    s->vb = 1; s->vb_reg = nreg; s->vb_sp = sp; s->vb_n1 = n1; s->vb_ls = LS; s->vb_l = L;
     s->smp = h->smp; s->gen = h->gen; s->loop = h->loop; s->ls = h->ls; s->le = h->le; s->pp = 0;
     return 1;
 }
@@ -1092,7 +1095,7 @@ static void draw_play(const char *name, double elapsed) {
     textf(SW - 24, 0, ATTR(C_LCYAN, C_BLUE), "SAM9407  %d/%d voices", used_now, nvoice);
     textf(1, 1, ATTR(C_GREY, C_BLACK), "%s", name);
     { static const char *const RN[3] = { "R: play once", "R: then next song", "R: repeat this song" }; textf(SW - 21, 1, ATTR(rep_mode ? C_LGREEN : C_DGREY, C_BLACK), "%s", RN[rep_mode]); }
-    if (tp) textf(1, 2, ATTR(C_WHITE, C_BLACK), "Song %d/%d   Row %3d   Tempo %3d   Time %d:%02d   Gain %.2f   L: loop %s", tf_cur + 1, tf_n, r, eng_tempo(), (int)elapsed / 60, (int)elapsed % 60, gain, tf_mode == 0 ? "hold" : tf_mode == 1 ? "restart" : "live");
+    if (tp) textf(1, 2, ATTR(C_WHITE, C_BLACK), "Song %d/%d  Row %3d  Tempo %3d  Time %d:%02d  Gain %.2f  L loop:%s  B buf:%s  K lag:%s", tf_cur + 1, tf_n, r, eng_tempo(), (int)elapsed / 60, (int)elapsed % 60, gain, tf_mode == 0 ? "hold" : tf_mode == 1 ? "restart" : "live", tf_vb ? "on" : "off", tf_lat ? "on" : "off");
     else textf(1, 2, ATTR(C_WHITE, C_BLACK), "Order %3d/%d   Pattern %3d   Row %3d   Tempo %3d   Time %d:%02d   Gain %.2f", o, song->nord, p, r, eng_tempo(), (int)elapsed / 60, (int)elapsed % 60, gain);
     { int bw = SW - 2, fill = song->nord > 0 ? (int)((double)bw * (o + 1) / song->nord + 0.5) : 0;
       for (int k = 0; k < bw; k++) put(1 + k, 3, k < fill ? 0xDC : 0xFA, ATTR(k < fill ? C_LCYAN : C_DGREY, C_BLACK)); }
@@ -1167,6 +1170,7 @@ static int play_song(const char *path, const char *name) {      /* 0 = ok, 1 = c
         ts = tfmx_load(buf, (size_t)n, sb, (size_t)ns, &err); free(sb);
         if (ts) { int idx[32]; int k = tfmx_subsongs(ts, idx, 32); if (k < 1) { k = 1; idx[0] = 0; } tf_n = k; tf_cur = 0;
 #ifdef SIMCARD
+            { extern unsigned long long xplay_mute; if (getenv("TFMUTE")) xplay_mute = strtoull(getenv("TFMUTE"), 0, 0); }
             if (getenv("TFSUB")) { tf_cur = atoi(getenv("TFSUB")); if (tf_cur >= k) tf_cur = 0; }
 #endif
             memcpy(tf_idx, idx, sizeof idx); tp = tfp_new(ts, idx[tf_cur], RATE); if (tp) { song = tf_build_song(ts, tfp_voices(tp)); if (song) song->nord = tf_n; } if (!song) { if (tp) tfp_free(tp); tp = NULL; tfmx_free(ts); ts = NULL; } }
@@ -1229,7 +1233,7 @@ static int play_song(const char *path, const char *name) {      /* 0 = ok, 1 = c
 #define STALL(what) do { double n_ = now(); if (n_ - sl > 0.1) stall_log(what, n_ - sl, n_ - t0); sl = n_; } while (0)
     while (1) {
         STALL("wait loop / end of the previous pass");
-        if (kbhit()) { int k = getkey(); if (k == K_Escape) break; if (!gmode && (k == 'm' || k == 'M')) textmode_next(); if (!gmode && (k == 's' || k == 'S')) { setup_screen(); t = now(); lastshow = 0; } if (k == 'r' || k == 'R') { rep_mode = (rep_mode + 1) % 3; rep_dirty = 1; } if (k == K_F10 && (gmode || g_avail)) { gfx_toggle(); t = now(); lastshow = 0; } if (k == K_Right) eng_seek(1); if (k == K_Left) eng_seek(-1); if (k >= K_F1 && k <= K_F8 && (gmode || k <= K_F1 + 4)) { gview = k - K_F1; gst = -1; } if (tp && (k == K_PageDown || k == K_PageUp)) { int nc = (tf_cur + (k == K_PageDown ? 1 : tf_n - 1)) % tf_n; TfmxPlayer *np = tfp_new(ts, tf_idx[nc], RATE); if (np) { stop_all(); tfp_free(tp); tp = np; tf_cur = nc; tfacc = 0; memset(slot, 0, sizeof slot); for (int q = 0; q < NSLOT; q++) slot[q].hw[0] = slot[q].hw[1] = -1; t = now(); } } else { if (k == K_PageDown) pv_ch0 += gmode ? PV_N : tv_n; if (k == K_PageUp) pv_ch0 -= gmode ? PV_N : tv_n; } if (tp && (k == 'l' || k == 'L')) tf_mode = (tf_mode + 1) % 3; if (gmode && k == 'g') gamma_set(ggamma - 0.1); if (gmode && k == 'G') gamma_set(ggamma + 0.1); if (k == '+' || k == '=') gain *= 1.12; if (k == '-') gain /= 1.12; if (gain > 3) gain = 3; if (gain < 0.05) gain = 0.05; }
+        if (kbhit()) { int k = getkey(); if (k == K_Escape) break; if (!gmode && (k == 'm' || k == 'M')) textmode_next(); if (!gmode && (k == 's' || k == 'S')) { setup_screen(); t = now(); lastshow = 0; } if (k == 'r' || k == 'R') { rep_mode = (rep_mode + 1) % 3; rep_dirty = 1; } if (k == K_F10 && (gmode || g_avail)) { gfx_toggle(); t = now(); lastshow = 0; } if (k == K_Right) eng_seek(1); if (k == K_Left) eng_seek(-1); if (k >= K_F1 && k <= K_F8 && (gmode || k <= K_F1 + 4)) { gview = k - K_F1; gst = -1; } if (tp && (k == K_PageDown || k == K_PageUp)) { int nc = (tf_cur + (k == K_PageDown ? 1 : tf_n - 1)) % tf_n; TfmxPlayer *np = tfp_new(ts, tf_idx[nc], RATE); if (np) { stop_all(); tfp_free(tp); tp = np; tf_cur = nc; tfacc = 0; memset(slot, 0, sizeof slot); for (int q = 0; q < NSLOT; q++) slot[q].hw[0] = slot[q].hw[1] = -1; t = now(); } } else { if (k == K_PageDown) pv_ch0 += gmode ? PV_N : tv_n; if (k == K_PageUp) pv_ch0 -= gmode ? PV_N : tv_n; } if (tp && (k == 'l' || k == 'L')) tf_mode = (tf_mode + 1) % 3; if (tp && (k == 'b' || k == 'B')) tf_vb = !tf_vb; if (tp && (k == 'k' || k == 'K')) tf_lat = !tf_lat; if (gmode && k == 'g') gamma_set(ggamma - 0.1); if (gmode && k == 'G') gamma_set(ggamma + 0.1); if (k == '+' || k == '=') gain *= 1.12; if (k == '-') gain /= 1.12; if (gain > 3) gain = 3; if (gain < 0.05) gain = 0.05; }
         sl = now();
         double tk0 = now();
         if (!eng_tick()) { ended = 1; break; }
