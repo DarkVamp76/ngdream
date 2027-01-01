@@ -46,7 +46,7 @@ static ITSong *song; static ITPlayer *pl; static SmpMem *mem;
  * (for an XSong the adapter of xadapt.c). */
 static XSong *xs; static XPlayer *xp;
 /* TFMX (Amiga, two files: mdat + smpl): tp is the engine, `song` holds the whole sample file as one sample (see tf_build_song); there is no pattern display yet. */
-static TfmxSong *ts; static TfmxPlayer *tp; static double tfacc;
+static TfmxSong *ts; static TfmxPlayer *tp; static double tfacc; static int tf_idx[32], tf_n, tf_cur; static int tf_mode = 2;   /* tf_mode (key L): what a card voice does when its loop changes: 0 hold, 1 restart, 2 live (new loop points without stopping the voice) */
 int xplay_pos(const XPlayer *p, int *ord, int *row);
 void ngp_it_tables_init(void);
 static int eng_tick(void) { return tp ? tfp_hw_tick(tp) : xp ? xplay_hw_tick(xp) : itp_hw_tick(pl); }
@@ -54,7 +54,7 @@ static int eng_tempo(void) { return tp ? tfp_hw_tempo(tp) : xp ? xplay_hw_tempo(
 static void eng_advance(int n) { if (tp) tfp_hw_advance(tp, n); else if (xp) xplay_hw_advance(xp, n); else itp_hw_advance(pl, n); }
 static int eng_seek(int dir) { return tp ? 0 : xp ? xplay_hw_seek(xp, dir) : itp_hw_seek(pl, dir); }
 static void eng_pos(int *o, int *p, int *r) {
-    if (tp) { *o = 0; *p = 0; *r = tfp_row(tp); return; }
+    if (tp) { *o = tf_cur; *p = 0; *r = tfp_row(tp); return; }
     if (!xp) { itp_pos(pl, o, p, r); return; }
     xplay_pos(xp, o, r); *p = *o >= 0 && *o < xs->nord ? xs->orders[*o] : 0;
 }
@@ -263,9 +263,19 @@ static int tick_voices(void) {
             if (configure(i, &h[i], s)) { fail = 1; return -1; }
         } else {
             int lchg = h[i].loop && (s->ls != h[i].ls || s->le != h[i].le);
-            if (tp && lchg && s->le == h[i].le && h[i].pos >= s->prev - 0.5) lchg = 0;     /* TFMX: a loop start that moves every tick (AddBegin) is taken over when the voice wraps, a restart per tick would click */
+            if (tp && lchg) {                                   /* TFMX: loops that move every tick (AddBegin / AddLen) */
+                int wrapped = h[i].pos < s->prev - 0.5;
+                long dls = (long)h[i].ls - (long)s->ls, dle = (long)h[i].le - (long)s->le;
+                if (tf_mode == 0) { if (labs(dls) <= 32 && labs(dle) <= 32) lchg = 0; }       /* hold: small changes are ignored, the card keeps the old loop */
+                else if (s->le == h[i].le && !wrapped) lchg = 0;                              /* restart: the new loop start is taken over when the voice wraps */
+            }
             int restart = s->smp != h[i].smp || s->gen != h[i].gen || s->loop != h[i].loop || lchg
                           || (!h[i].pingpong && fabs(s->exp - h[i].pos) > 0.5);
+            if (restart && tp && tf_mode == 2 && s->smp == h[i].smp && s->gen == h[i].gen && s->loop == h[i].loop && s->hw[0] >= 0 && fabs(s->exp - h[i].pos) <= 0.5 && h[i].loop) {
+                const SmpMem *mm = &mem[h[i].smp - song->smp]; uint32_t pos = (uint32_t)h[i].pos;     /* live: new loop points without stopping the voice */
+                if (sam_voice_mem(s->hw[0], 0, mm->base + pos, mm->base + h[i].ls, mm->base + h[i].le)) { fail = 1; return -1; }
+                s->ls = h[i].ls; s->le = h[i].le; restart = 0;
+            }
             if (restart) { if (configure(i, &h[i], s)) { fail = 1; return -1; } }
             else if (update(&h[i], s)) { fail = 1; return -1; }
         }
@@ -720,6 +730,7 @@ static void draw_play_stage(int stage) {
         gfx_text(24, 16, 1.5, 0xEBF0FF, 255, b);
         int el = (int)(now() - gplay_t0); snprintf(b, sizeof b, "%d:%02d", el / 60, el % 60);
         gfx_text(616 - gfx_text_w(1.5, b), 16, 1.5, 0x8594BD, 255, b);
+        if (tp) snprintf(b, sizeof b, "Song %d/%d   Row %d   Tempo %d   Loop %s", tf_cur + 1, tf_n, r, eng_tempo(), tf_mode == 0 ? "hold" : tf_mode == 1 ? "restart" : "live"); else
         snprintf(b, sizeof b, "Order %d/%d   Pattern %d   Row %d   Tempo %d", o, song->nord, p, r, eng_tempo());
         gfx_text(24, 46, 1.0, 0x8594BD, 255, b);
         snprintf(b, sizeof b, "Voices %d/%d   Gain %.2f", used_now, nvoice, gain);
@@ -985,7 +996,8 @@ static void draw_play(const char *name, double elapsed) {
     textf(SW - 24, 0, ATTR(C_LCYAN, C_BLUE), "SAM9407  %d/%d voices", used_now, nvoice);
     textf(1, 1, ATTR(C_GREY, C_BLACK), "%s", name);
     { static const char *const RN[3] = { "R: play once", "R: then next song", "R: repeat this song" }; textf(SW - 21, 1, ATTR(rep_mode ? C_LGREEN : C_DGREY, C_BLACK), "%s", RN[rep_mode]); }
-    textf(1, 2, ATTR(C_WHITE, C_BLACK), "Order %3d/%d   Pattern %3d   Row %3d   Tempo %3d   Time %d:%02d   Gain %.2f", o, song->nord, p, r, eng_tempo(), (int)elapsed / 60, (int)elapsed % 60, gain);
+    if (tp) textf(1, 2, ATTR(C_WHITE, C_BLACK), "Song %d/%d   Row %3d   Tempo %3d   Time %d:%02d   Gain %.2f   L: loop %s", tf_cur + 1, tf_n, r, eng_tempo(), (int)elapsed / 60, (int)elapsed % 60, gain, tf_mode == 0 ? "hold" : tf_mode == 1 ? "restart" : "live");
+    else textf(1, 2, ATTR(C_WHITE, C_BLACK), "Order %3d/%d   Pattern %3d   Row %3d   Tempo %3d   Time %d:%02d   Gain %.2f", o, song->nord, p, r, eng_tempo(), (int)elapsed / 60, (int)elapsed % 60, gain);
     { int bw = SW - 2, fill = song->nord > 0 ? (int)((double)bw * (o + 1) / song->nord + 0.5) : 0;
       for (int k = 0; k < bw; k++) put(1 + k, 3, k < fill ? 0xDC : 0xFA, ATTR(k < fill ? C_LCYAN : C_DGREY, C_BLACK)); }
     int top = 5, bot = SH - 2;
@@ -1057,7 +1069,7 @@ static int play_song(const char *path, const char *name) {      /* 0 = ok, 1 = c
         if (g) { fseek(g, 0, SEEK_END); ns = ftell(g); fseek(g, 0, SEEK_SET); sb = malloc(ns ? ns : 1); if (!sb || fread(sb, 1, (size_t)ns, g) != (size_t)ns) { free(sb); sb = NULL; } fclose(g); }
         if (!sb) { free(buf); message("TFMX: cannot read the sample file"); return 0; }
         ts = tfmx_load(buf, (size_t)n, sb, (size_t)ns, &err); free(sb);
-        if (ts) { int idx[32]; int k = tfmx_subsongs(ts, idx, 32); tp = tfp_new(ts, k > 0 ? idx[0] : 0, RATE); if (tp) song = tf_build_song(ts, tfp_voices(tp)); if (!song) { if (tp) tfp_free(tp); tp = NULL; tfmx_free(ts); ts = NULL; } }
+        if (ts) { int idx[32]; int k = tfmx_subsongs(ts, idx, 32); if (k < 1) { k = 1; idx[0] = 0; } tf_n = k; tf_cur = 0; memcpy(tf_idx, idx, sizeof idx); tp = tfp_new(ts, idx[0], RATE); if (tp) { song = tf_build_song(ts, tfp_voices(tp)); if (song) song->nord = tf_n; } if (!song) { if (tp) tfp_free(tp); tp = NULL; tfmx_free(ts); ts = NULL; } }
     }
     else if (n > 4 && !memcmp(buf, "IMPM", 4)) song = it_load(buf, n, &err);
     else {                                                       /* MOD, S3M and XM: the engines of the ngPlayer with the hardware interface, seen through the adapter */
@@ -1117,7 +1129,7 @@ static int play_song(const char *path, const char *name) {      /* 0 = ok, 1 = c
 #define STALL(what) do { double n_ = now(); if (n_ - sl > 0.1) stall_log(what, n_ - sl, n_ - t0); sl = n_; } while (0)
     while (1) {
         STALL("wait loop / end of the previous pass");
-        if (kbhit()) { int k = getkey(); if (k == K_Escape) break; if (!gmode && (k == 'm' || k == 'M')) textmode_next(); if (!gmode && (k == 's' || k == 'S')) { setup_screen(); t = now(); lastshow = 0; } if (k == 'r' || k == 'R') { rep_mode = (rep_mode + 1) % 3; rep_dirty = 1; } if (k == K_F10 && (gmode || g_avail)) { gfx_toggle(); t = now(); lastshow = 0; } if (k == K_Right) eng_seek(1); if (k == K_Left) eng_seek(-1); if (k >= K_F1 && k <= K_F8 && (gmode || k <= K_F1 + 4)) { gview = k - K_F1; gst = -1; } if (k == K_PageDown) pv_ch0 += gmode ? PV_N : tv_n; if (k == K_PageUp) pv_ch0 -= gmode ? PV_N : tv_n; if (gmode && k == 'g') gamma_set(ggamma - 0.1); if (gmode && k == 'G') gamma_set(ggamma + 0.1); if (k == '+' || k == '=') gain *= 1.12; if (k == '-') gain /= 1.12; if (gain > 3) gain = 3; if (gain < 0.05) gain = 0.05; }
+        if (kbhit()) { int k = getkey(); if (k == K_Escape) break; if (!gmode && (k == 'm' || k == 'M')) textmode_next(); if (!gmode && (k == 's' || k == 'S')) { setup_screen(); t = now(); lastshow = 0; } if (k == 'r' || k == 'R') { rep_mode = (rep_mode + 1) % 3; rep_dirty = 1; } if (k == K_F10 && (gmode || g_avail)) { gfx_toggle(); t = now(); lastshow = 0; } if (k == K_Right) eng_seek(1); if (k == K_Left) eng_seek(-1); if (k >= K_F1 && k <= K_F8 && (gmode || k <= K_F1 + 4)) { gview = k - K_F1; gst = -1; } if (tp && (k == K_PageDown || k == K_PageUp)) { int nc = (tf_cur + (k == K_PageDown ? 1 : tf_n - 1)) % tf_n; TfmxPlayer *np = tfp_new(ts, tf_idx[nc], RATE); if (np) { stop_all(); tfp_free(tp); tp = np; tf_cur = nc; tfacc = 0; memset(slot, 0, sizeof slot); for (int q = 0; q < NSLOT; q++) slot[q].hw[0] = slot[q].hw[1] = -1; t = now(); } } else { if (k == K_PageDown) pv_ch0 += gmode ? PV_N : tv_n; if (k == K_PageUp) pv_ch0 -= gmode ? PV_N : tv_n; } if (tp && (k == 'l' || k == 'L')) tf_mode = (tf_mode + 1) % 3; if (gmode && k == 'g') gamma_set(ggamma - 0.1); if (gmode && k == 'G') gamma_set(ggamma + 0.1); if (k == '+' || k == '=') gain *= 1.12; if (k == '-') gain /= 1.12; if (gain > 3) gain = 3; if (gain < 0.05) gain = 0.05; }
         sl = now();
         double tk0 = now();
         if (!eng_tick()) { ended = 1; break; }
