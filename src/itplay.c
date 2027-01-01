@@ -985,6 +985,9 @@ static void progress(int i, int n, unsigned long kb) {
     show();
 }
 static void message(const char *msg) { status(msg); text(2, 4, ATTR(C_DGREY, C_BLACK), "press a key", -1); show(); getkey(); }
+static void stall_log(const char *what, double d, double at) {      /* a section of the play loop took more than 100 ms: where and how long */
+    FILE *lf = fopen("ITLOG.TXT", "a"); if (lf) { fprintf(lf, "  STALL %.0f ms in: %s (at %.1f s)\n", d * 1000, what, at); fclose(lf); }
+}
 static void gfx_toggle(void) {
     if (gmode) { gfx_close(); gmode = 0; textmode3(1); gview = cfg_vt; }
     else { if (gfx_open(gfx_ovl)) { message(gfx_error()); return; } gmode = 1; ews_init(); gamma_load(); gfx_gamma(ggamma); gview = cfg_vg; }
@@ -1051,24 +1054,32 @@ static int play_song(const char *path, const char *name) {      /* 0 = ok, 1 = c
     lg_tick = lg_tickmax = lg_slice = lg_s0 = lg_ch = lg_wait = lg_framewall = lg_framemax = 0; lg_ticks = lg_s0n = lg_chn = lg_frames = lg_late = 0; lg_latemax = 0; lg_last = now();
     gname = name; gplay_t0 = now(); gview = gmode ? cfg_vg : cfg_vt; pv_ch0 = 0; cu_o = cu_p = cu_r = -1; memset(ch_note, 0, sizeof ch_note); memset(ch_fx, 0, sizeof ch_fx); free(smp_t); smp_t = calloc(song->nsmp + 2, sizeof *smp_t);
     double t = now(), t0 = t, lastshow = 0; long ticks = 0; int ended = 0;
+    double sl = now();
+#define STALL(what) do { double n_ = now(); if (n_ - sl > 0.1) stall_log(what, n_ - sl, n_ - t0); sl = n_; } while (0)
     while (1) {
+        STALL("wait loop / end of the previous pass");
         if (kbhit()) { int k = getkey(); if (k == K_Escape) break; if (!gmode && (k == 'm' || k == 'M')) textmode_next(); if (!gmode && (k == 's' || k == 'S')) { setup_screen(); t = now(); lastshow = 0; } if (k == K_F10 && (gmode || g_avail)) { gfx_toggle(); t = now(); lastshow = 0; } if (k == K_Right) eng_seek(1); if (k == K_Left) eng_seek(-1); if (k >= K_F1 && k <= K_F8 && (gmode || k <= K_F1 + 4)) { gview = k - K_F1; gst = -1; } if (k == K_PageDown) pv_ch0 += gmode ? PV_N : tv_n; if (k == K_PageUp) pv_ch0 -= gmode ? PV_N : tv_n; if (gmode && k == 'g') gamma_set(ggamma - 0.1); if (gmode && k == 'G') gamma_set(ggamma + 0.1); if (k == '+' || k == '=') gain *= 1.12; if (k == '-') gain /= 1.12; if (gain > 3) gain = 3; if (gain < 0.05) gain = 0.05; }
+        sl = now();
         double tk0 = now();
         if (!eng_tick()) { ended = 1; break; }
+        STALL("eng_tick");
         if (tick_voices()) break;
+        STALL("tick_voices (card)");
         int tempo = eng_tempo(); int tl = RATE * 5 / (tempo * 2);
         eng_advance(tl);
         record_exp();
         ticks++; cells_update();
+        STALL("advance / cells");
 #ifdef MAXTICKS
         if (ticks >= MAXTICKS) break;
 #endif
         t += 2.5 / tempo;
         double w = now();
         { double c = w - tk0; lg_tick += c; if (c > lg_tickmax) lg_tickmax = c; lg_ticks++; if (w - t > 0.005) { lg_late++; if (w - t > lg_latemax) lg_latemax = w - t; } if (w - lg_last >= 1.0) lg_write(w - t0, tempo); }
+        STALL("statistics / log write");
         if (w - t > 0.005) { glate++; if (w - t > glate_max) glate_max = w - t; }       /* the tick is late: statistics */
-        if (!gmode && w - lastshow > 0.02) { gdt = 0.5; draw_play(name, w - t0); lastshow = w; }
-        { double wa = now(); while (now() < t && !kbhit()) { if (gmode) { double w2 = now(); if (t - w2 > 0.0015) gfx_slice(t - 0.001); } } lg_wait += now() - wa; }
+        if (!gmode && w - lastshow > 0.02) { gdt = 0.5; draw_play(name, w - t0); lastshow = w; STALL("draw_play (text screen)"); }
+        { double wa = now(); while (now() < t && !kbhit()) { if (gmode) { double w2 = now(); if (t - w2 > 0.0015) { gfx_slice(t - 0.001); double g1 = now() - w2; if (g1 > 0.1) stall_log("gfx_slice (glide frame)", g1, w2 - t0); } } } lg_wait += now() - wa; }
         if (w - t > 0.5) t = w;     /* running late: do not rush to catch up */
     }
     stop_all();
