@@ -402,6 +402,7 @@ static double level_step(int ch) {     /* like ngPlayer's overview: level = (pea
 
 static int gfx_mode; static const char *gfx_ovl;   /* gfx_mode: 0 = automatic (GLIDE2X.OVL in the current directory or next to the program; no message if there is none), 1 = glide wanted (error shown), 2 = text only */
 static int gmode;        /* 1 = the play screen is drawn through the graphics layer (3dfx) instead of the text screen */
+static int g_avail;     /* a GLIDE2X.OVL was found: F10 switches between the text screen and 3dfx while playing */
 /* the look of ngPlayer: dark navy backdrop, cards with a soft edge, bars with a gradient and a gloss line, peak marks, glowing pan marker */
 #define PAL_BG0 0x090B14
 #define PAL_BG1 0x121726
@@ -679,7 +680,7 @@ static void view_mixer(int stage) {
 }
 static void view_keys(void) {
     static const char *const K[][2] = { { "F1 .. F8", "switch the view" }, { "Left / Right", "previous / next order" }, { "PgUp / PgDn", "pattern view: other channels" }, { "+ / -", "gain" },
-                                       { "g / G", "gamma darker / lighter" }, { "ESC", "stop and back to the file list" } };
+                                       { "g / G", "gamma darker / lighter" }, { "F10", "back to the text screen" }, { "ESC", "stop and back to the file list" } };
     for (unsigned i = 0; i < sizeof K / sizeof *K; i++) { gfx_text(24, V_TOP + (int)i * 20, 1.0, 0xDCE2F5, 255, K[i][0]); gfx_text(24 + 16 * 8, V_TOP + (int)i * 20, 1.0, 0x8594BD, 255, K[i][1]); }
     gfx_text(24, V_TOP + 150, 1.0, 0x4D5980, 255, "Levels follow the waveform of the samples (peak of the next 13 ms);");
     gfx_text(24, V_TOP + 170, 1.0, 0x4D5980, 255, "the notes and effects come from the pattern of the song.");
@@ -970,6 +971,7 @@ static void draw_play(const char *name, double elapsed) {
     fillrow(SH - 1, ATTR(C_BLACK, C_GREY));
     { static const char *const T[5] = { "F1 Channels", "F2 Pattern", "F3 Song", "F4 Keys", "F5 Scopes" }; int x = 1;
       for (int v = 0; v < 5; v++) { int a = v == gview ? ATTR(C_WHITE, C_BLUE) : ATTR(C_BLACK, C_GREY); text(x, SH - 1, a, T[v], -1); x += (int)strlen(T[v]) + 2; }
+      if (g_avail) { text(x, SH - 1, ATTR(C_BLACK, C_LGREEN), "F10 3dfx", -1); x += 10; }
       textf(x + 2, SH - 1, ATTR(C_BLACK, C_GREY), "S setup   M mode %dx%d   ESC stop   Left/Right order   +/- gain", SW, SH); }
     show();
 }
@@ -983,6 +985,15 @@ static void progress(int i, int n, unsigned long kb) {
     show();
 }
 static void message(const char *msg) { status(msg); text(2, 4, ATTR(C_DGREY, C_BLACK), "press a key", -1); show(); getkey(); }
+static void stall_log(const char *what, double d, double at) {      /* a section of the play loop took more than 100 ms: where and how long */
+    FILE *lf = fopen("ITLOG.TXT", "a"); if (lf) { fprintf(lf, "  STALL %.0f ms in: %s (at %.1f s)\n", d * 1000, what, at); fclose(lf); }
+}
+static void gfx_toggle(void) {
+    if (gmode) { gfx_close(); gmode = 0; textmode3(1); gview = cfg_vt; }
+    else { if (gfx_open(gfx_ovl)) { message(gfx_error()); return; } gmode = 1; ews_init(); gamma_load(); gfx_gamma(ggamma); gview = cfg_vg; }
+    gst = -1; pv_ch0 = 0;
+    { FILE *lf = fopen("ITLOG.TXT", "a"); if (lf) { fprintf(lf, "---- switched to %s\n", gmode ? "3dfx graphics" : "text screen"); fclose(lf); } }
+}
 
 static void stop_all(void) {
     nfree = 0;
@@ -1043,24 +1054,32 @@ static int play_song(const char *path, const char *name) {      /* 0 = ok, 1 = c
     lg_tick = lg_tickmax = lg_slice = lg_s0 = lg_ch = lg_wait = lg_framewall = lg_framemax = 0; lg_ticks = lg_s0n = lg_chn = lg_frames = lg_late = 0; lg_latemax = 0; lg_last = now();
     gname = name; gplay_t0 = now(); gview = gmode ? cfg_vg : cfg_vt; pv_ch0 = 0; cu_o = cu_p = cu_r = -1; memset(ch_note, 0, sizeof ch_note); memset(ch_fx, 0, sizeof ch_fx); free(smp_t); smp_t = calloc(song->nsmp + 2, sizeof *smp_t);
     double t = now(), t0 = t, lastshow = 0; long ticks = 0; int ended = 0;
+    double sl = now();
+#define STALL(what) do { double n_ = now(); if (n_ - sl > 0.1) stall_log(what, n_ - sl, n_ - t0); sl = n_; } while (0)
     while (1) {
-        if (kbhit()) { int k = getkey(); if (k == K_Escape) break; if (!gmode && (k == 'm' || k == 'M')) textmode_next(); if (!gmode && (k == 's' || k == 'S')) { setup_screen(); t = now(); lastshow = 0; } if (k == K_Right) eng_seek(1); if (k == K_Left) eng_seek(-1); if (k >= K_F1 && k <= K_F8 && (gmode || k <= K_F1 + 4)) { gview = k - K_F1; gst = -1; } if (k == K_PageDown) pv_ch0 += gmode ? PV_N : tv_n; if (k == K_PageUp) pv_ch0 -= gmode ? PV_N : tv_n; if (gmode && k == 'g') gamma_set(ggamma - 0.1); if (gmode && k == 'G') gamma_set(ggamma + 0.1); if (k == '+' || k == '=') gain *= 1.12; if (k == '-') gain /= 1.12; if (gain > 3) gain = 3; if (gain < 0.05) gain = 0.05; }
+        STALL("wait loop / end of the previous pass");
+        if (kbhit()) { int k = getkey(); if (k == K_Escape) break; if (!gmode && (k == 'm' || k == 'M')) textmode_next(); if (!gmode && (k == 's' || k == 'S')) { setup_screen(); t = now(); lastshow = 0; } if (k == K_F10 && (gmode || g_avail)) { gfx_toggle(); t = now(); lastshow = 0; } if (k == K_Right) eng_seek(1); if (k == K_Left) eng_seek(-1); if (k >= K_F1 && k <= K_F8 && (gmode || k <= K_F1 + 4)) { gview = k - K_F1; gst = -1; } if (k == K_PageDown) pv_ch0 += gmode ? PV_N : tv_n; if (k == K_PageUp) pv_ch0 -= gmode ? PV_N : tv_n; if (gmode && k == 'g') gamma_set(ggamma - 0.1); if (gmode && k == 'G') gamma_set(ggamma + 0.1); if (k == '+' || k == '=') gain *= 1.12; if (k == '-') gain /= 1.12; if (gain > 3) gain = 3; if (gain < 0.05) gain = 0.05; }
+        sl = now();
         double tk0 = now();
         if (!eng_tick()) { ended = 1; break; }
+        STALL("eng_tick");
         if (tick_voices()) break;
+        STALL("tick_voices (card)");
         int tempo = eng_tempo(); int tl = RATE * 5 / (tempo * 2);
         eng_advance(tl);
         record_exp();
         ticks++; cells_update();
+        STALL("advance / cells");
 #ifdef MAXTICKS
         if (ticks >= MAXTICKS) break;
 #endif
         t += 2.5 / tempo;
         double w = now();
         { double c = w - tk0; lg_tick += c; if (c > lg_tickmax) lg_tickmax = c; lg_ticks++; if (w - t > 0.005) { lg_late++; if (w - t > lg_latemax) lg_latemax = w - t; } if (w - lg_last >= 1.0) lg_write(w - t0, tempo); }
+        STALL("statistics / log write");
         if (w - t > 0.005) { glate++; if (w - t > glate_max) glate_max = w - t; }       /* the tick is late: statistics */
-        if (!gmode && w - lastshow > 0.02) { gdt = 0.5; draw_play(name, w - t0); lastshow = w; }
-        { double wa = now(); while (now() < t && !kbhit()) { if (gmode) { double w2 = now(); if (t - w2 > 0.0015) gfx_slice(t - 0.001); } } lg_wait += now() - wa; }
+        if (!gmode && w - lastshow > 0.02) { gdt = 0.5; draw_play(name, w - t0); lastshow = w; STALL("draw_play (text screen)"); }
+        { double wa = now(); while (now() < t && !kbhit()) { if (gmode) { double w2 = now(); if (t - w2 > 0.0015) { gfx_slice(t - 0.001); double g1 = now() - w2; if (g1 > 0.1) stall_log("gfx_slice (glide frame)", g1, w2 - t0); } } } lg_wait += now() - wa; }
         if (w - t > 0.5) t = w;     /* running late: do not rush to catch up */
     }
     stop_all();
@@ -1223,6 +1242,7 @@ int main(int argc, char **argv) {
     gfx_set_exe(argv[0]); cfg_load(argv[0]);
     if (argc > 5) { if (!strcmp(argv[5], "text")) gfx_mode = 2; else if (!strncmp(argv[5], "glide", 5)) { gfx_mode = 1; if (argv[5][5] == '=') gfx_ovl = argv[5] + 6; else if (argc > 6) gfx_ovl = argv[6]; } }   /* glide=path or: glide path */
     if (gfx_mode == 0 && cfg_goff) gfx_mode = 2;
+    g_avail = gfx_available(gfx_ovl);
     if (nvoice < 1) nvoice = 1;
     if (nvoice > 62) nvoice = 62;
     if (autoport) { base = sam_find(); if (!base) { printf("No SAM9407 found at 300h..340h (read-only search for the idle status B0h).\nIs the EWS64 in the PC and set up (TerraTec init tool)? Another port: NGDREAM - <port in hex>\n"); return 1; } }

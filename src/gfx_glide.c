@@ -60,6 +60,14 @@ static void tex_init(void) {
 
 const char *gfx_error(void) { return errbuf; }
 
+int gfx_available(const char *ovl) {      /* is there a GLIDE2X.OVL (given path, current directory, folder of the program)? */
+    char p[300]; FILE *f;
+    if (ovl) { f = fopen(ovl, "rb"); if (f) { fclose(f); return 1; } return 0; }
+    f = fopen("GLIDE2X.OVL", "rb"); if (f) { fclose(f); return 1; }
+    if (exedir[0]) { snprintf(p, sizeof p, "%sGLIDE2X.OVL", exedir); f = fopen(p, "rb"); if (f) { fclose(f); return 1; } }
+    return 0;
+}
+
 int gfx_open(const char *ovl) {
     char err[160];
     if (is_open) return 0;
