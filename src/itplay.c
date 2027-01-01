@@ -37,7 +37,7 @@ typedef struct { uint32_t base, baser; int up; } SmpMem;          /* word addres
 
 typedef struct {                  /* what the card voice of an engine slot was last told */
     int hw[2];                    /* card voices (-1 = none); [1] only for stereo samples */
-    const ITSmp *smp; unsigned gen; double exp; uint32_t ls, le; int loop, pp; double prev;
+    const ITSmp *smp; unsigned gen; double exp; uint32_t ls, le; int loop, pp; double prev; int vb; uint32_t vb_sp, vb_n1, vb_ls, vb_l;
     int vol, ml[2], mr[2], pitch;
 } Slot;
 
@@ -87,11 +87,18 @@ static void eff_gains(const ITHwVoice *h, double *gl, double *gr) {
     if (was_stereo && was_stereo[h->smp - song->smp]) { double c = (*gl + *gr) * 0.5; *gl = *gr = c; }
 }
 
+#ifdef SIMCARD
+void sim_advance(int n);
+static double now(void) { static double vt; return vt += 2e-6; }        /* simulated card: time runs by itself, the song plays at once */
+#else
 static double now(void) { return (double)uclock() / UCLOCKS_PER_SEC; }
+#endif
 
 /* ---------------- sample upload ---------------- */
 static void progress(int i, int n, unsigned long kb);
 static int gbase; static uint32_t card_words, st_maxlen; static int st_stereo, st_cross, st_maxn;
+#define VBW 8192u
+static uint32_t vb_base; static int tf_tl;        /* tf_tl: output samples of the tick that is being prepared */
 static int upload(uint32_t *total_words) {
     uint32_t a = 0x100000;                     /* bank 4: free RAM on the EWS64S (map read from the card) */
     static uint16_t tmp[8192];
@@ -121,6 +128,10 @@ static int upload(uint32_t *total_words) {
         }
         mem[i].up = 1;
         progress(i, song->nsmp, (unsigned long)((a - 0x100000) * 2 / 1024));
+    }
+    if (tp) {                                  /* TFMX: a short buffer per voice for the tick in which a voice goes from its running segment into its loop (see tf_voice) */
+        a = (a + BANKW - 1) & ~(BANKW - 1); vb_base = a; a += 8 * VBW;
+        if (a > MEMEND) return -1;
     }
     *total_words = a - 0x100000;
     return 0;
@@ -222,6 +233,58 @@ static void record_exp(void) {      /* after the engine moved the positions on: 
     for (int i = 0; i < NSLOT; i++) { ITHwVoice h; eng_get(i, &h); slot[i].exp = h.pos; }
 }
 
+/* TFMX voice, the tick in which it passes from the running segment into its loop. Paula plays the rest of the running segment and then jumps to the loop
+ * (AUDxLC / AUDxLEN); a card voice has one loop only. In that tick the card voice plays a small buffer: the rest of the segment followed by the loop
+ * body, enough for the tick. The next tick hands the voice back to the sample file at the place where the card really is.
+ * Returns 1 = the voice was handled here, 0 = the normal path, -1 = card error. */
+static int tf_voice(int i, const ITHwVoice *h, Slot *s, int newv) {
+#ifdef SIMCARD
+    if (getenv("TFVB") && atoi(getenv("TFVB")) == 0) return 0;
+#endif
+    const SmpMem *mm = &mem[h->smp - song->smp]; const int8_t *blob = (const int8_t *)h->smp->data; uint32_t blen = h->smp->len;
+    uint32_t LS, LE; tfp_hw_loop(tp, i, &LS, &LE);
+    int fresh = newv || s->gen != h->gen || s->smp != h->smp || s->loop != h->loop;
+    uint32_t sp = (uint32_t)h->pos; int have_cp = 0;
+    if (!fresh && s->hw[0] >= 0) {                   /* where the card really is, in sample file coordinates */
+        uint32_t cp;
+        if (!sam_voice_pos(s->hw[0], &cp)) {
+            if (s->vb && cp >= vb_base + (uint32_t)i * VBW && cp < vb_base + (uint32_t)(i + 1) * VBW) { uint32_t q = cp - (vb_base + (uint32_t)i * VBW); sp = q < s->vb_n1 ? s->vb_sp + q : s->vb_ls + (q - s->vb_n1) % s->vb_l; have_cp = 1; }
+            else if (!s->vb && cp >= mm->base && cp < mm->base + blen) { sp = cp - mm->base; have_cp = 1; }
+        }
+    }
+    (void)have_cp;
+    if (sp >= blen) sp = blen ? blen - 1 : 0;
+    int B = h->loop && (h->ls != LS || h->le != LE);
+    double travel = h->step * tf_tl;
+    int wrap = B && (double)sp + travel + 1.0 >= (double)h->le;
+    if (!wrap) {
+        if (!s->vb) return 0;                         /* nothing special: the normal path */
+        uint32_t st = sp < h->le ? sp : (h->le > 0 ? h->le - 1 : 0);     /* hand the voice back to the sample file */
+        if (sam_voice_mem(s->hw[0], 0, mm->base + st, mm->base + (h->ls < h->le ? h->ls : st), mm->base + h->le)) return -1;
+        s->vb = 0; s->ls = h->ls; s->le = h->le; s->gen = h->gen;
+        return update(h, s) ? -1 : 1;
+    }
+    uint32_t n1 = h->le > sp ? h->le - sp : 0, L = LE > LS ? LE - LS : 1;
+    uint32_t cover = (uint32_t)(travel * 2.0) + 64, total = n1 + cover;
+    if (total > VBW || !blen) return 0;
+    static uint16_t tmp[8192];
+    for (uint32_t k = 0; k < total; k++) { uint32_t idx = k < n1 ? sp + k : LS + (k - n1) % L; if (idx >= blen) idx = blen - 1; tmp[k] = (uint16_t)((int16_t)(blob[idx] * 256)); }
+    uint32_t vb = vb_base + (uint32_t)i * VBW, lp = total >= 8 ? total - 8 : 0;
+    if (sam_wr(vb, tmp, (int)total)) return -1;
+    if (fresh) {
+        int vol, ml, mr; gains(h, &vol, &ml, &mr, 0, 0);
+        if (sam_voice_stop(s->hw[0]) || sam_voice_mem(s->hw[0], 0, vb, vb + lp, vb + total) || sam_voice_vol(s->hw[0], vol) || sam_voice_main(s->hw[0], mr, ml)
+            || sam_voice_aux(s->hw[0], 0, 0) || sam_voice_pitch(s->hw[0], pitchof(h->step)) || sam_voice_start(s->hw[0])) return -1;
+        s->vol = vol; s->ml[0] = ml; s->mr[0] = mr; s->pitch = pitchof(h->step);
+    } else {
+        if (sam_voice_mem(s->hw[0], 0, vb, vb + lp, vb + total)) return -1;
+        if (update(h, s)) return -1;
+    }
+    s->vb = 1; s->vb_sp = sp; s->vb_n1 = n1; s->vb_ls = LS; s->vb_l = L;
+    s->smp = h->smp; s->gen = h->gen; s->loop = h->loop; s->ls = h->ls; s->le = h->le; s->pp = 0;
+    return 1;
+}
+
 static int tick_voices(void) {
     ITHwVoice h[NSLOT]; Cand c[NSLOT]; int nc = 0; char sel[NSLOT] = {0};
     memset(chl, 0, sizeof chl); memset(chr_, 0, sizeof chr_); memset(scgain, 0, sizeof scgain);
@@ -260,8 +323,11 @@ static int tick_voices(void) {
             if (nfree < (stereo ? 2 : 1)) continue;
             s->hw[0] = hwalloc(cr); s->hw[1] = stereo ? hwalloc(cr) : -1;
             if (s->hw[0] == -2 || s->hw[1] == -2) { fail = 1; return -1; }
-            if (configure(i, &h[i], s)) { fail = 1; return -1; }
+            int tr = tp ? tf_voice(i, &h[i], s, 1) : 0; if (tr < 0) { fail = 1; return -1; }
+            if (!tr && configure(i, &h[i], s)) { fail = 1; return -1; }
         } else {
+            int tr = tp ? tf_voice(i, &h[i], s, 0) : 0; if (tr < 0) { fail = 1; return -1; }
+            if (tr) { s->prev = h[i].pos; used_now += (stereo ? 2 : 1) * (iscross(h[i].smp) ? 2 : 1); continue; }
             int lchg = h[i].loop && (s->ls != h[i].ls || s->le != h[i].le);
             if (tp && lchg) {                                   /* TFMX: loops that move every tick (AddBegin / AddLen) */
                 int wrapped = h[i].pos < s->prev - 0.5;
@@ -1075,7 +1141,11 @@ static int play_song(const char *path, const char *name) {      /* 0 = ok, 1 = c
         if (g) { fseek(g, 0, SEEK_END); ns = ftell(g); fseek(g, 0, SEEK_SET); sb = malloc(ns ? ns : 1); if (!sb || fread(sb, 1, (size_t)ns, g) != (size_t)ns) { free(sb); sb = NULL; } fclose(g); }
         if (!sb) { free(buf); message("TFMX: cannot read the sample file"); return 0; }
         ts = tfmx_load(buf, (size_t)n, sb, (size_t)ns, &err); free(sb);
-        if (ts) { int idx[32]; int k = tfmx_subsongs(ts, idx, 32); if (k < 1) { k = 1; idx[0] = 0; } tf_n = k; tf_cur = 0; memcpy(tf_idx, idx, sizeof idx); tp = tfp_new(ts, idx[0], RATE); if (tp) { song = tf_build_song(ts, tfp_voices(tp)); if (song) song->nord = tf_n; } if (!song) { if (tp) tfp_free(tp); tp = NULL; tfmx_free(ts); ts = NULL; } }
+        if (ts) { int idx[32]; int k = tfmx_subsongs(ts, idx, 32); if (k < 1) { k = 1; idx[0] = 0; } tf_n = k; tf_cur = 0;
+#ifdef SIMCARD
+            if (getenv("TFSUB")) { tf_cur = atoi(getenv("TFSUB")); if (tf_cur >= k) tf_cur = 0; }
+#endif
+            memcpy(tf_idx, idx, sizeof idx); tp = tfp_new(ts, idx[tf_cur], RATE); if (tp) { song = tf_build_song(ts, tfp_voices(tp)); if (song) song->nord = tf_n; } if (!song) { if (tp) tfp_free(tp); tp = NULL; tfmx_free(ts); ts = NULL; } }
     }
     else if (n > 4 && !memcmp(buf, "IMPM", 4)) song = it_load(buf, n, &err);
     else {                                                       /* MOD, S3M and XM: the engines of the ngPlayer with the hardware interface, seen through the adapter */
@@ -1140,11 +1210,14 @@ static int play_song(const char *path, const char *name) {      /* 0 = ok, 1 = c
         double tk0 = now();
         if (!eng_tick()) { ended = 1; break; }
         STALL("eng_tick");
+        int tempo = eng_tempo(); int tl = RATE * 5 / (tempo * 2); double dt = 2.5 / tempo;
+        if (tp) { dt = 1.0 / tfp_hw_tick_hz(tp); tfacc += RATE * dt; tl = (int)tfacc; tfacc -= tl; tf_tl = tl; }      /* TFMX ticks are not a whole BPM */
         if (tick_voices()) break;
         STALL("tick_voices (card)");
-        int tempo = eng_tempo(); int tl = RATE * 5 / (tempo * 2); double dt = 2.5 / tempo;
-        if (tp) { dt = 1.0 / tfp_hw_tick_hz(tp); tfacc += RATE * dt; tl = (int)tfacc; tfacc -= tl; }      /* TFMX ticks are not a whole BPM */
         eng_advance(tl);
+#ifdef SIMCARD
+        sim_advance(tl);
+#endif
         record_exp();
         ticks++; cells_update();
         STALL("advance / cells");

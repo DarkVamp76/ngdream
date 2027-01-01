@@ -41,4 +41,8 @@ mock: | build
 
 clean:
 	rm -rf build
-.PHONY: all mock clean
+sim: | build
+	gcc -O1 -g -w -DSIMCARD -DMAXTICKS=1500 -Itools/mock -Isrc -Icore -o build/itplay_sim src/itplay.c tools/mock/simsam.c src/stubs.c $(CORE) -lm
+	@echo "run: MOCKKEYS=q SIMWAV=out.wav [TFSUB=n] [SIMJITTER=40] build/itplay_sim file.tfx nocard 55 0.5   (a simulated card that really plays; compare out.wav with ngPlayer)"
+
+.PHONY: all mock sim clean
