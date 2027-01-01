@@ -46,8 +46,8 @@ static ITSong *song; static ITPlayer *pl; static SmpMem *mem;
  * (for an XSong the adapter of xadapt.c). */
 static XSong *xs; static XPlayer *xp;
 /* TFMX (Amiga, two files: mdat + smpl): tp is the engine, `song` holds the whole sample file as one sample (see tf_build_song); there is no pattern display yet. */
-static TfmxSong *ts; static TfmxPlayer *tp; static double tfacc; static int tf_idx[32], tf_n, tf_cur; static int tf_vb = 1, tf_lat = 1;   /* keys B / K: the voice buffers, the bus time compensation (on / off, to compare by ear) */
-static int tf_mode = 2;   /* tf_mode (key L): what a card voice does when its loop changes: 0 hold, 1 restart, 2 live (new loop points without stopping the voice) */
+static TfmxSong *ts; static TfmxPlayer *tp; static double tfacc; static int tf_idx[32], tf_n, tf_cur; static int tf_vb = 0, tf_lat = 0;   /* keys B / K: the voice buffers, the bus time compensation (on / off, to compare by ear) */
+static int tf_mode = 0;   /* tf_mode (key L): what a card voice does when its loop changes: 0 hold, 1 restart, 2 live (new loop points without stopping the voice) */
 int xplay_pos(const XPlayer *p, int *ord, int *row);
 void ngp_it_tables_init(void);
 static int eng_tick(void) { return tp ? tfp_hw_tick(tp) : xp ? xplay_hw_tick(xp) : itp_hw_tick(pl); }
