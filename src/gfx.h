@@ -8,6 +8,7 @@
 /* ovl: path of a GLIDE2X.OVL, or NULL = GLIDE2X.OVL in the current directory, then in the folder of the program.  0 = ok, else message in gfx_error() */
 void        gfx_set_exe(const char *argv0);        /* the folder of the program is searched for GLIDE2X.OVL as well */
 int         gfx_open(const char *ovl);
+int         gfx_available(const char *ovl);       /* 1 = a GLIDE2X.OVL is there (same search as gfx_open) */
 const char *gfx_error(void);
 void        gfx_close(void);                       /* back to the text mode */
 void        gfx_begin(uint32_t rgb);               /* clear the frame */
@@ -36,6 +37,7 @@ int         gfx_text_w(double scale, const char *s);                            
 #else
 static inline void gfx_set_exe(const char *a) { (void)a; }
 static inline int gfx_open(const char *o) { (void)o; return -1; }
+static inline int gfx_available(const char *o) { (void)o; return 0; }
 static inline const char *gfx_error(void) { return "no graphics in this build"; }
 static inline void gfx_close(void) {}
 static inline void gfx_begin(uint32_t c) { (void)c; }
