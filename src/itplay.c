@@ -88,17 +88,19 @@ static void eff_gains(const ITHwVoice *h, double *gl, double *gr) {
 }
 
 #ifdef SIMCARD
-void sim_advance(int n);
+void sim_advance(int n); double sim_clock(void);
+#define TFCLOCK() sim_clock()
 static double now(void) { static double vt; return vt += 2e-6; }        /* simulated card: time runs by itself, the song plays at once */
 #else
 static double now(void) { return (double)uclock() / UCLOCKS_PER_SEC; }
+#define TFCLOCK() now()
 #endif
 
 /* ---------------- sample upload ---------------- */
 static void progress(int i, int n, unsigned long kb);
 static int gbase; static uint32_t card_words, st_maxlen; static int st_stereo, st_cross, st_maxn;
 #define VBW 8192u
-static uint32_t vb_base; static int tf_tl;        /* tf_tl: output samples of the tick that is being prepared */
+static uint32_t vb_base; static int tf_tl; static double tf_tread, tf_memt = 0.0002, tf_wrt = 0.000002;   /* time of the last GET_POS read; running averages: seconds of a VOI_MEM command, of one word of a WRT_MEM */        /* tf_tl: output samples of the tick that is being prepared */
 static int upload(uint32_t *total_words) {
     uint32_t a = 0x100000;                     /* bank 4: free RAM on the EWS64S (map read from the card) */
     static uint16_t tmp[8192];
@@ -234,6 +236,21 @@ static void record_exp(void) {      /* after the engine moved the positions on: 
     for (int i = 0; i < NSLOT; i++) { ITHwVoice h; eng_get(i, &h); slot[i].exp = h.pos; }
 }
 
+/* The voice position read from the card is old when the new start is set: GET_POS, (for the buffer) WRT_MEM and VOI_MEM take time on the bus and the voice plays on.
+ * Without making up for that every live update sets the voice back by some samples, 50 to 275 times a second. tf_memt / tf_wrt are running averages of the real durations. */
+static uint32_t tf_later(uint32_t pos, const ITHwVoice *h, double extra) {
+#ifdef SIMCARD
+    if (getenv("TFLAT") && !atoi(getenv("TFLAT"))) return pos;
+#endif
+    double d = (TFCLOCK() - tf_tread + extra) * RATE * h->step; if (d < 0 || d > 4000) d = 0;
+    uint32_t n = pos + (uint32_t)d;
+    if (h->loop && n >= h->le && h->le > h->ls) n = h->ls + (n - h->le) % (h->le - h->ls);
+    else if (n >= h->smp->len) n = h->smp->len ? h->smp->len - 1 : 0;
+    return n;
+}
+static int tf_mem(int v, uint32_t st, uint32_t ls, uint32_t le) {
+    double t0 = TFCLOCK(); int r = sam_voice_mem(v, 0, st, ls, le); double d = TFCLOCK() - t0; if (d > 0 && d < 0.01) tf_memt = tf_memt * 0.9 + d * 0.1; return r;
+}
 /* TFMX voice, the tick in which it passes from the running segment into its loop. Paula plays the rest of the running segment and then jumps to the loop
  * (AUDxLC / AUDxLEN); a card voice has one loop only. In that tick the card voice plays a small buffer: the rest of the segment followed by the loop
  * body, enough for the tick. The next tick hands the voice back to the sample file at the place where the card really is.
@@ -250,6 +267,7 @@ static int tf_voice(int i, const ITHwVoice *h, Slot *s, int newv) {
     if (!fresh && s->hw[0] >= 0) {                   /* where the card really is, in sample file coordinates */
         uint32_t cp;
         if (!sam_voice_pos(s->hw[0], &cp)) {
+            tf_tread = TFCLOCK();
             if (s->vb && cp >= vb_base + (uint32_t)i * VBW && cp < vb_base + (uint32_t)(i + 1) * VBW) { uint32_t q = cp - (vb_base + (uint32_t)i * VBW); sp = q < s->vb_n1 ? s->vb_sp + q : s->vb_ls + (q - s->vb_n1) % s->vb_l; have_cp = 1; }
             else if (!s->vb && cp >= mm->base && cp < mm->base + blen) { sp = cp - mm->base; have_cp = 1; }
         }
@@ -262,25 +280,27 @@ static int tf_voice(int i, const ITHwVoice *h, Slot *s, int newv) {
     if (wrap && (h->le > sp ? h->le - sp : 0) + (uint32_t)(travel * 2.0) + 64 > VBW) wrap = 0;      /* too long for the buffer: the normal path */
     if (!wrap) {
         if (!s->vb) return 0;                         /* nothing special: the normal path */
+        if (have_cp) sp = tf_later(sp, h, tf_memt);
         uint32_t st = sp < h->le ? sp : (h->le > 0 ? h->le - 1 : 0);     /* hand the voice back to the sample file */
-        if (sam_voice_mem(s->hw[0], 0, mm->base + st, mm->base + (h->ls < h->le ? h->ls : st), mm->base + h->le)) return -1;
+        if (tf_mem(s->hw[0], mm->base + st, mm->base + (h->ls < h->le ? h->ls : st), mm->base + h->le)) return -1;
         s->vb = 0; s->ls = h->ls; s->le = h->le; s->gen = h->gen;
         return update(h, s) ? -1 : 1;
     }
+    if (have_cp) { uint32_t est = (h->le > sp ? h->le - sp : 0) + (uint32_t)(travel * 2.0) + 64; sp = tf_later(sp, h, tf_memt + 0.00004 + est * tf_wrt); }
     uint32_t n1 = h->le > sp ? h->le - sp : 0, L = LE > LS ? LE - LS : 1;
     uint32_t cover = (uint32_t)(travel * 2.0) + 64, total = n1 + cover;
     if (!blen) return 0;
     static uint16_t tmp[8192];
     for (uint32_t k = 0; k < total; k++) { uint32_t idx = k < n1 ? sp + k : LS + (k - n1) % L; if (idx >= blen) idx = blen - 1; tmp[k] = (uint16_t)((int16_t)(blob[idx] * 256)); }
     uint32_t vb = vb_base + (uint32_t)i * VBW, lp = total >= 8 ? total - 8 : 0;
-    if (sam_wr(vb, tmp, (int)total)) return -1;
+    { double t0 = TFCLOCK(); if (sam_wr(vb, tmp, (int)total)) return -1; double d = TFCLOCK() - t0; if (d > 0 && d < 0.05 && total > 64) tf_wrt = tf_wrt * 0.9 + (d / total) * 0.1; }
     if (fresh) {
         int vol, ml, mr; gains(h, &vol, &ml, &mr, 0, 0);
         if (sam_voice_stop(s->hw[0]) || sam_voice_mem(s->hw[0], 0, vb, vb + lp, vb + total) || sam_voice_vol(s->hw[0], vol) || sam_voice_main(s->hw[0], mr, ml)
             || sam_voice_aux(s->hw[0], 0, 0) || sam_voice_pitch(s->hw[0], pitchof(h->step)) || sam_voice_start(s->hw[0])) return -1;
         s->vol = vol; s->ml[0] = ml; s->mr[0] = mr; s->pitch = pitchof(h->step);
     } else {
-        if (sam_voice_mem(s->hw[0], 0, vb, vb + lp, vb + total)) return -1;
+        if (tf_mem(s->hw[0], vb, vb + lp, vb + total)) return -1;
         if (update(h, s)) return -1;
     }
     s->vb = 1; s->vb_sp = sp; s->vb_n1 = n1; s->vb_ls = LS; s->vb_l = L;
@@ -344,11 +364,12 @@ static int tick_voices(void) {
                 const SmpMem *mm = &mem[h[i].smp - song->smp]; uint32_t pos = (uint32_t)h[i].pos;     /* live: new loop points without stopping the voice (measured: VOI_MEM on a running voice takes start, loop and end at once) */
                 uint32_t cp;     /* the voice goes on from where the card really is (not from the engine position: the PC and the card clocks drift, a jump would click every tick) */
                 if (!sam_voice_pos(s->hw[0], &cp) && cp >= mm->base && cp < mm->base + h[i].smp->len) {
+                    tf_tread = TFCLOCK();
                     uint32_t o = cp - mm->base;
                     if (o >= h[i].le && h[i].le > h[i].ls) o = h[i].ls + (o - h[i].le) % (h[i].le - h[i].ls);
-                    pos = o;
+                    pos = tf_later(o, &h[i], tf_memt);
                 }
-                if (sam_voice_mem(s->hw[0], 0, mm->base + pos, mm->base + h[i].ls, mm->base + h[i].le)) { fail = 1; return -1; }
+                if (tf_mem(s->hw[0], mm->base + pos, mm->base + h[i].ls, mm->base + h[i].le)) { fail = 1; return -1; }
                 s->ls = h[i].ls; s->le = h[i].le; restart = 0;
             }
             if (restart) { if (configure(i, &h[i], s)) { fail = 1; return -1; } }
