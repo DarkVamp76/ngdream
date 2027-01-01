@@ -25,3 +25,4 @@ int  sam_voice_aux(int v, int right, int left);
 int  sam_voice_pitch(int v, int pitch);        /* 0x400 = nominal */
 int  sam_voice_filter(int v, int q, int fc);   /* 255 = open */
 int  sam_voice_pos(int v, uint32_t *waddr);    /* current position, word address; 0 = ok */
+int  sam_voice_posraw(int v, int *b);      /* the 5 answer bytes of GET_POS, unpacked (experiments) */

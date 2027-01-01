@@ -267,12 +267,18 @@ static int tick_voices(void) {
                 int wrapped = h[i].pos < s->prev - 0.5;
                 long dls = (long)h[i].ls - (long)s->ls, dle = (long)h[i].le - (long)s->le;
                 if (tf_mode == 0) { if (labs(dls) <= 32 && labs(dle) <= 32) lchg = 0; }       /* hold: small changes are ignored, the card keeps the old loop */
-                else if (s->le == h[i].le && !wrapped) lchg = 0;                              /* restart: the new loop start is taken over when the voice wraps */
+                else if (tf_mode == 1 && s->le == h[i].le && !wrapped) lchg = 0;                              /* restart: the new loop start is taken over when the voice wraps */
             }
             int restart = s->smp != h[i].smp || s->gen != h[i].gen || s->loop != h[i].loop || lchg
                           || (!h[i].pingpong && fabs(s->exp - h[i].pos) > 0.5);
             if (restart && tp && tf_mode == 2 && s->smp == h[i].smp && s->gen == h[i].gen && s->loop == h[i].loop && s->hw[0] >= 0 && fabs(s->exp - h[i].pos) <= 0.5 && h[i].loop) {
-                const SmpMem *mm = &mem[h[i].smp - song->smp]; uint32_t pos = (uint32_t)h[i].pos;     /* live: new loop points without stopping the voice */
+                const SmpMem *mm = &mem[h[i].smp - song->smp]; uint32_t pos = (uint32_t)h[i].pos;     /* live: new loop points without stopping the voice (measured: VOI_MEM on a running voice takes start, loop and end at once) */
+                uint32_t cp;     /* the voice goes on from where the card really is (not from the engine position: the PC and the card clocks drift, a jump would click every tick) */
+                if (!sam_voice_pos(s->hw[0], &cp) && cp >= mm->base && cp < mm->base + h[i].smp->len) {
+                    uint32_t o = cp - mm->base;
+                    if (o >= h[i].le && h[i].le > h[i].ls) o = h[i].ls + (o - h[i].le) % (h[i].le - h[i].ls);
+                    pos = o;
+                }
                 if (sam_voice_mem(s->hw[0], 0, mm->base + pos, mm->base + h[i].ls, mm->base + h[i].le)) { fail = 1; return -1; }
                 s->ls = h[i].ls; s->le = h[i].le; restart = 0;
             }
