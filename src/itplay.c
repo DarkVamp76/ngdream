@@ -1095,7 +1095,7 @@ static void draw_play(const char *name, double elapsed) {
     textf(SW - 24, 0, ATTR(C_LCYAN, C_BLUE), "SAM9407  %d/%d voices", used_now, nvoice);
     textf(1, 1, ATTR(C_GREY, C_BLACK), "%s", name);
     { static const char *const RN[3] = { "R: play once", "R: then next song", "R: repeat this song" }; textf(SW - 21, 1, ATTR(rep_mode ? C_LGREEN : C_DGREY, C_BLACK), "%s", RN[rep_mode]); }
-    if (tp) textf(1, 2, ATTR(C_WHITE, C_BLACK), "Song %d/%d  Row %3d  Tempo %3d  Time %d:%02d  Gain %.2f  L loop:%s  B buf:%s  K lag:%s", tf_cur + 1, tf_n, r, eng_tempo(), (int)elapsed / 60, (int)elapsed % 60, gain, tf_mode == 0 ? "hold" : tf_mode == 1 ? "restart" : "live", tf_vb ? "on" : "off", tf_lat ? "on" : "off");
+    if (tp) textf(1, 2, ATTR(C_WHITE, C_BLACK), "Song %d/%d  Row %3d  Tempo %3d  Time %d:%02d  Gain %.2f  L:%s  B:%s  K:%s", tf_cur + 1, tf_n, r, eng_tempo(), (int)elapsed / 60, (int)elapsed % 60, gain, tf_mode == 0 ? "hold" : tf_mode == 1 ? "restart" : "live", tf_vb ? "on" : "off", tf_lat ? "on" : "off");
     else textf(1, 2, ATTR(C_WHITE, C_BLACK), "Order %3d/%d   Pattern %3d   Row %3d   Tempo %3d   Time %d:%02d   Gain %.2f", o, song->nord, p, r, eng_tempo(), (int)elapsed / 60, (int)elapsed % 60, gain);
     { int bw = SW - 2, fill = song->nord > 0 ? (int)((double)bw * (o + 1) / song->nord + 0.5) : 0;
       for (int k = 0; k < bw; k++) put(1 + k, 3, k < fill ? 0xDC : 0xFA, ATTR(k < fill ? C_LCYAN : C_DGREY, C_BLACK)); }
