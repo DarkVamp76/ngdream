@@ -236,9 +236,10 @@ static int tick_voices(void) {
 }
 
 /* ---------------- text mode screen (80x25, written directly) ---------------- */
-#define SW 80
-#define SH 25
-static uint16_t scr[SW * SH];
+#define SMAX_W 255
+#define SMAX_H 100
+static int SW = 80, SH = 25;                                  /* the size of the text mode in use (VESA text modes up to 132 x 60 and more) */
+static uint16_t scr[SMAX_W * SMAX_H];
 enum { C_BLACK, C_BLUE, C_GREEN, C_CYAN, C_RED, C_MAGENTA, C_BROWN, C_GREY, C_DGREY, C_LBLUE, C_LGREEN, C_LCYAN, C_LRED, C_LMAGENTA, C_YELLOW, C_WHITE };
 #define ATTR(fg, bg) ((bg) << 4 | (fg))
 
@@ -252,11 +253,58 @@ static void fillrow(int y, int attr) { for (int x = 0; x < SW; x++) put(x, y, ' 
 #ifdef __DJGPP__
 #include <dpmi.h>
 #include <sys/movedata.h>
-/* text mode 3 (80x25) set by the BIOS and the 4000 bytes copied straight to B8000h: independent of the screen size the BIOS data area reports */
-static void textmode3(int hide_cursor) { __dpmi_regs r; memset(&r, 0, sizeof r); r.x.ax = 3; __dpmi_int(0x10, &r); r.h.ah = 1; r.x.cx = hide_cursor ? 0x2000 : 0x0607; __dpmi_int(0x10, &r); }
-static void show(void) { dosmemput(scr, sizeof scr, 0xB8000); }
+/* Text modes: the VESA text modes of the card (VBE function 4F01h tells columns and rows; 132x60 and the like), plus the VGA modes 80x25 and 80x50 (8x8 font).
+ * The screen is written straight to B8000h, so the size comes from the mode list and not from the BIOS data area. */
+typedef struct { int id, cols, rows; } TMode;      /* id: VBE mode number, 0 = mode 3 (80x25), -1 = mode 3 with the 8x8 font (80x50) */
+static TMode tmodes[40]; static int ntm, tmi = -1;
+#include <go32.h>
+static int vbe_call(int ax, int bx, int cx, uint32_t buf, __dpmi_regs *r) {
+    memset(r, 0, sizeof *r); r->x.ax = ax; r->x.bx = bx; r->x.cx = cx; r->x.es = buf >> 4; r->x.di = buf & 15; __dpmi_int(0x10, r); return r->x.ax == 0x4F;
+}
+static void tmodes_probe(void) {
+    if (ntm) return;
+    tmodes[ntm++] = (TMode){ 0, 80, 25 }; tmodes[ntm++] = (TMode){ -1, 80, 50 };
+    uint32_t tb = __tb; __dpmi_regs r; uint8_t blk[512];
+    int ids[64], nid = 0;
+    memset(blk, 0, sizeof blk); memcpy(blk, "VBE2", 4); dosmemput(blk, 512, tb);
+    if (vbe_call(0x4F00, 0, 0, tb, &r)) {
+        dosmemget(tb, 512, blk);
+        uint32_t lp = (uint32_t)(blk[14] | blk[15] << 8) + ((uint32_t)(blk[16] | blk[17] << 8) << 4);         /* far pointer to the mode list */
+        uint16_t w; for (int i = 0; i < 64; i++) { dosmemget(lp + 2 * i, 2, &w); if (w == 0xFFFF) break; ids[nid++] = w; }
+    }
+    for (int k = 0x108; k <= 0x10C; k++) { int have = 0; for (int i = 0; i < nid; i++) if (ids[i] == k) have = 1; if (!have && nid < 64) ids[nid++] = k; }   /* the standard text modes */
+    for (int i = 0; i < nid && ntm < 40; i++) {
+        memset(blk, 0, 256); dosmemput(blk, 256, tb);
+        if (!vbe_call(0x4F01, 0, ids[i], tb, &r)) continue;
+        dosmemget(tb, 256, blk);
+        int attr = blk[0] | blk[1] << 8, xr = blk[0x12] | blk[0x13] << 8, yr = blk[0x14] | blk[0x15] << 8;
+        if ((attr & 0x10) || !(attr & 1)) continue;                              /* a graphics mode or not supported */
+        if (xr < 80 || xr > SMAX_W || yr < 25 || yr > SMAX_H) continue;
+        int dup = 0; for (int j = 0; j < ntm; j++) if (tmodes[j].cols == xr && tmodes[j].rows == yr) dup = 1;
+        if (!dup) tmodes[ntm++] = (TMode){ ids[i], xr, yr };
+    }
+    for (int i = 0; i < ntm; i++) for (int j = i + 1; j < ntm; j++) if (tmodes[j].cols * tmodes[j].rows < tmodes[i].cols * tmodes[i].rows) { TMode t = tmodes[i]; tmodes[i] = tmodes[j]; tmodes[j] = t; }   /* small to large */
+    tmi = ntm - 1;                                                           /* the largest one is the default */
+}
+static int textmode_set_id(int id) {
+    __dpmi_regs r; memset(&r, 0, sizeof r);
+    if (id > 0) { r.x.ax = 0x4F02; r.x.bx = id; __dpmi_int(0x10, &r); if (r.x.ax != 0x4F) { memset(&r, 0, sizeof r); r.x.ax = 3; __dpmi_int(0x10, &r); return -1; } return 0; }
+    r.x.ax = 3; __dpmi_int(0x10, &r);
+    if (id < 0) { memset(&r, 0, sizeof r); r.x.ax = 0x1112; r.h.bl = 0; __dpmi_int(0x10, &r); }
+    return 0;
+}
+static void textmode3(int hide_cursor) {
+    tmodes_probe();
+    if (tmi < 0) tmi = 0;
+    if (textmode_set_id(tmodes[tmi].id)) { tmi = 0; textmode_set_id(0); }    /* the card did not take the mode: back to 80x25 */
+    SW = tmodes[tmi].cols; SH = tmodes[tmi].rows;
+    __dpmi_regs r; memset(&r, 0, sizeof r); r.h.ah = 1; r.x.cx = hide_cursor ? 0x2000 : 0x0607; __dpmi_int(0x10, &r);
+}
+static void textmode_next(void) { tmodes_probe(); tmi = (tmi + 1) % ntm; textmode3(1); }    /* key M: the next size */
+static void show(void) { dosmemput(scr, (size_t)SW * SH * 2, 0xB8000); }
 #else
 static void textmode3(int hide_cursor) { (void)hide_cursor; }
+static void textmode_next(void) {}
 static void show(void) { ScreenUpdate(scr); }
 #endif
 
@@ -631,41 +679,106 @@ static void gfx_slice(double deadline) {                /* draws until the deadl
     }
 }
 
-static void draw_play(const char *name, double elapsed) {
-    int o, p, r; itp_pos(pl, &o, &p, &r);
-    cls(ATTR(C_GREY, C_BLACK));
-    fillrow(0, ATTR(C_WHITE, C_BLUE)); textf(1, 0, ATTR(C_WHITE, C_BLUE), "ITPLAY  %s", song->title[0] ? song->title : name);
-    textf(SW - 24, 0, ATTR(C_LCYAN, C_BLUE), "SAM9407  %d/%d voices", used_now, nvoice);
-    textf(1, 1, ATTR(C_GREY, C_BLACK), "%s", name);
-    textf(1, 2, ATTR(C_WHITE, C_BLACK), "Order %3d/%d  Pattern %3d  Row %3d   Tempo %3d   Time %d:%02d   Gain %.2f",
-          o, song->nord, p, r, itp_hw_tempo(pl), (int)elapsed / 60, (int)elapsed % 60, gain);
-    textf(1, 3, ATTR(C_DGREY, C_BLACK), "wanted peak %d   stolen: audible %d, loud %d, all %d", wanted_peak, stolen_total, stolen_loud, stolen_all);
-    int nch = song->nch > 0 ? (song->nch > 64 ? 64 : song->nch) : 1;
-    int cols = (nch + 18) / 19; if (cols > 4) cols = 4; int rows = (nch + cols - 1) / cols;
-    int colw = SW / cols, panw = colw >= 60 ? 17 : colw >= 40 ? 9 : 7, barw = colw - 3 - 1 - panw - 2; if (barw > 40) barw = 40;
+/* ---------------- the text mode interface: F1 channels, F2 pattern, F3 song, F4 keys; it uses the whole text mode (80x25 up to 132x60 and more) ---------------- */
+static const uint8_t TXFX[6] = { C_DGREY, C_YELLOW, C_LCYAN, C_LMAGENTA, C_LRED, C_LGREEN };     /* the colour of an effect class, like FXCOL of the graphics */
+static int tv_n = 6;                                  /* pattern view: channels shown (set by the drawing) */
+static void t_channels(int top, int bot, double now_t) {
+    int nch = view_nch(), R = bot - top + 1;
+    int cols = (nch + R - 1) / R; if (cols < 1) cols = 1; if (cols > 4) cols = 4;
+    int rows = (nch + cols - 1) / cols, colw = SW / cols;
+    int panw = colw >= 50 ? 11 : colw >= 30 ? 7 : 0, notew = colw >= 36 ? 4 : 0, fxw = 0;
+    int barw = colw - 5 - notew - panw - (panw ? 1 : 0); if (colw >= 56) { fxw = colw >= 90 ? 14 : 8; barw -= fxw + 1; }
+    if (barw > 60) { fxw += barw - 60; barw = 60; if (fxw > 26) fxw = 26; }
     for (int ch = 0; ch < nch; ch++) {
-        int cx = (ch / rows) * colw, cy = 5 + ch % rows;
-        double L = chl[ch] * gain, R = chr_[ch] * gain, mx = L > R ? L : R;
+        int cx = (ch / rows) * colw, cy = top + ch % rows;
+        double L = chl[ch] * gain, Rr = chr_[ch] * gain, mx = L > Rr ? L : Rr;
         double db = mx > 1e-6 ? 20.0 * log10(mx) : -99.0;
         if (db > lvl[ch]) lvl[ch] = db; else { lvl[ch] -= 1.5; if (lvl[ch] < -99) lvl[ch] = -99; if (db > lvl[ch]) lvl[ch] = db; }
-        if (L + R > 1e-6) { panpos[ch] = R / (L + R); panlive[ch] = 1; }
+        if (L + Rr > 1e-6) { panpos[ch] = Rr / (L + Rr); panlive[ch] = 1; }
         textf(cx + 1, cy, ATTR(C_DGREY, C_BLACK), "%02d", ch + 1);
         double f = (lvl[ch] + 50.0) / 44.0; f = f < 0 ? 0 : f > 1 ? 1 : f;
         int cells = (int)(f * barw + 0.5);
         for (int k = 0; k < barw; k++) {
-            double q = (double)(k + 1) / barw;
-            int col = q > 0.85 ? C_LRED : q > 0.62 ? C_YELLOW : C_LGREEN;
+            double q = (double)(k + 1) / barw; int col = q > 0.85 ? C_LRED : q > 0.62 ? C_YELLOW : C_LGREEN;
             if (k < cells) put(cx + 4 + k, cy, 0xDB, ATTR(col, C_BLACK)); else put(cx + 4 + k, cy, 0xFA, ATTR(C_DGREY, C_BLACK));
         }
-        int px = cx + 4 + barw + 1;
-        for (int k = 0; k < panw; k++) put(px + k, cy, k == panw / 2 ? 0xC5 : 0xC4, ATTR(C_DGREY, C_BLACK));
-        if (panlive[ch]) { int m = (int)(panpos[ch] * (panw - 1) + 0.5); put(px + m, cy, 0xFE, ATTR(f > 0.02 ? C_LCYAN : C_DGREY, C_BLACK)); }
+        int x = cx + 4 + barw + 1;
+        if (notew && ch_note[ch][0]) { double age = now_t - ch_note_t[ch]; text(x, cy, ATTR(age < 0.25 ? C_WHITE : C_GREY, C_BLACK), ch_note[ch], -1); }
+        x += notew;
+        if (fxw && ch_fx[ch][0]) { double age = now_t - ch_fx_t[ch]; if (age < 2.5) text(x, cy, ATTR(age < 1.0 ? TXFX[ch_fxcls[ch] < 6 ? ch_fxcls[ch] : 5] : C_DGREY, C_BLACK), ch_fx[ch], fxw - 1); }
+        x += fxw ? fxw + 1 : 0;
+        if (panw) {
+            for (int k = 0; k < panw; k++) put(x + k, cy, k == panw / 2 ? 0xC5 : 0xC4, ATTR(C_DGREY, C_BLACK));
+            if (panlive[ch]) { int m = (int)(panpos[ch] * (panw - 1) + 0.5); put(x + m, cy, 0xFE, ATTR(f > 0.02 ? C_LCYAN : C_DGREY, C_BLACK)); }
+        }
     }
-    fillrow(SH - 1, ATTR(C_BLACK, C_GREY)); text(1, SH - 1, ATTR(C_BLACK, C_GREY), "ESC stop   Left/Right previous/next order   + / - gain", -1);
+}
+static void t_pattern(int top, int bot, int p, int r) {
+    int nch = view_nch(), cw = 11, n = (SW - 6) / cw; if (n > nch) n = nch; if (n < 1) n = 1; tv_n = n;
+    int ch0 = pv_ch0; if (ch0 >= nch) ch0 = ((nch - 1) / n) * n; if (ch0 < 0) ch0 = 0; pv_ch0 = ch0;
+    int valid = p >= 0 && p < song->npat && song->pat[p], nrows = valid ? song->rows[p] : 64, R = bot - top;
+    text(1, top, ATTR(C_DGREY, C_BLACK), "ROW", -1);
+    for (int c = 0; c < n && ch0 + c < nch; c++) textf(5 + c * cw, top, ATTR(C_LCYAN, C_BLACK), "CH %02d", ch0 + c + 1);
+    if (nch > n) textf(SW - 8, top, ATTR(C_DGREY, C_BLACK), "%d/%d", ch0 / n + 1, (nch + n - 1) / n);
+    for (int k = 0; k < R; k++) {
+        int row = r - R / 2 + k, y = top + 1 + k; if (row < 0 || row >= nrows) continue;
+        int cur = row == r, bg = cur ? C_BLUE : C_BLACK;
+        if (cur) for (int x = 0; x < SW; x++) put(x, y, ' ', ATTR(C_WHITE, C_BLUE));
+        textf(1, y, ATTR(cur ? C_WHITE : row % 4 == 0 ? C_GREY : C_DGREY, bg), "%03d", row);
+        if (!valid) continue;
+        for (int c = 0; c < n && ch0 + c < nch; c++) {
+            const ITCell *cell = &song->pat[p][(size_t)row * 64 + ch0 + c]; int x = 5 + c * cw;
+            char nb[4], fb[4]; cell_note(cell, nb); cell_fx3(cell, fb);
+            if (nb[0]) text(x, y, ATTR(cur ? C_WHITE : C_GREY, bg), nb, -1); else text(x, y, ATTR(C_DGREY, bg), "\xFA\xFA\xFA", -1);
+            if (cell->has & IT_HAS_INST) textf(x + 4, y, ATTR(C_LCYAN, bg), "%02d", cell->inst % 100); else text(x + 4, y, ATTR(C_DGREY, bg), "\xFA\xFA", -1);
+            if (fb[0]) { int cls = (cell->has & IT_HAS_CMD) ? fx_class(cell) : 1; text(x + 7, y, ATTR(TXFX[cls < 6 ? cls : 5], bg), fb, -1); } else text(x + 7, y, ATTR(C_DGREY, bg), "\xFA\xFA\xFA", -1);
+        }
+    }
+}
+static void t_song(int top, int bot, double now_t) {
+    char b[160]; double kb = card_words * 2.0 / 1024, tot = (MEMEND - 0x100000u) * 2.0 / 1024, f = kb / tot;
+    textf(1, top, ATTR(C_WHITE, C_BLACK), "%.60s", song->title[0] ? song->title : gname);
+    textf(1, top + 1, ATTR(C_GREY, C_BLACK), "Orders %d   Patterns %d   Channels %d   Samples %d   Instruments %d   Speed %d   Tempo %d", song->nord, song->npat, song->nch, song->nsmp, song->ninst, song->speed, song->tempo);
+    textf(1, top + 2, ATTR(C_GREY, C_BLACK), "%s   %s   %s%s", song->flags & 1 ? "Stereo" : "Mono", song->flags & 8 ? "Linear slides" : "Amiga slides", song->flags & 4 ? "Instruments" : "Samples", song->flags & 16 ? "   Old effects" : "");
+    text(1, top + 4, ATTR(C_DGREY, C_BLACK), "CARD  TERRATEC EWS64  SAM9407  44.1 kHz", -1);
+    textf(1, top + 5, ATTR(C_LCYAN, C_BLACK), "Voices %d / %d     stolen: audible %d, loud %d, all %d     wanted peak %d", used_now, nvoice, stolen_total, stolen_loud, stolen_all, wanted_peak);
+    int bw = SW - 40 > 20 ? (SW - 40 < 60 ? SW - 40 : 60) : 20, fill = (int)(bw * f + 0.5); if (fill < 1 && kb > 0) fill = 1;
+    text(1, top + 6, ATTR(C_GREY, C_BLACK), "Sample RAM", -1);
+    for (int k = 0; k < bw; k++) put(12 + k, top + 6, k < fill ? 0xDB : 0xFA, ATTR(k < fill ? (f > 0.85 ? C_LRED : C_LCYAN) : C_DGREY, C_BLACK));
+    snprintf(b, sizeof b, "%.2f of %.0f MB (%.1f %%)   free %.2f MB", kb / 1024, tot / 1024, f * 100, (tot - kb) / 1024);
+    text(13 + bw, top + 6, ATTR(C_GREY, C_BLACK), b, SW - 14 - bw);
+    textf(12, top + 7, ATTR(C_GREY, C_BLACK), "%d stereo samples, %d cross-bank, largest #%d (%.0f KB)", st_stereo, st_cross, st_maxn, st_maxlen * 2.0 / 1024);
+    int y0 = top + 10; text(1, y0 - 1, ATTR(C_DGREY, C_BLACK), "SAMPLES", -1);
+    int R = bot - y0 + 1, colw = 36, cols = SW / colw; if (cols < 1) cols = 1;
+    for (int n = 1; n <= song->nsmp; n++) {
+        int col = (n - 1) / R; if (col >= cols) break;
+        int x = 1 + col * colw, y = y0 + (n - 1) % R;
+        int act = smp_t && now_t - smp_t[n] < 0.3;
+        textf(x, y, ATTR(act ? C_LCYAN : C_GREY, C_BLACK), "%02d %-22.22s %4luK", n, song->smp[n].name, (unsigned long)(song->smp[n].len * (song->smp[n].is16 ? 2 : 1) / 1024));
+    }
+}
+static void t_keys(int top) {
+    static const char *const K[][2] = { { "F1 .. F4", "channels / pattern / song / keys" }, { "Left / Right", "previous / next order" }, { "PgUp / PgDn", "pattern view: other channels" }, { "+ / -", "gain" },
+                                       { "M", "text mode: the next size (80x25 .. VESA text modes of the card)" }, { "ESC", "stop and back to the file list" } };
+    for (unsigned i = 0; i < sizeof K / sizeof *K; i++) { text(2, top + (int)i, ATTR(C_WHITE, C_BLACK), K[i][0], -1); text(18, top + (int)i, ATTR(C_GREY, C_BLACK), K[i][1], -1); }
+}
+static void draw_play(const char *name, double elapsed) {
+    int o, p, r; itp_pos(pl, &o, &p, &r); double tn = now();
+    cls(ATTR(C_GREY, C_BLACK));
+    fillrow(0, ATTR(C_WHITE, C_BLUE)); textf(1, 0, ATTR(C_WHITE, C_BLUE), "ITPLAY  %s", song->title[0] ? song->title : name);
+    textf(SW - 24, 0, ATTR(C_LCYAN, C_BLUE), "SAM9407  %d/%d voices", used_now, nvoice);
+    textf(1, 1, ATTR(C_GREY, C_BLACK), "%s", name);
+    textf(1, 2, ATTR(C_WHITE, C_BLACK), "Order %3d/%d   Pattern %3d   Row %3d   Tempo %3d   Time %d:%02d   Gain %.2f", o, song->nord, p, r, itp_hw_tempo(pl), (int)elapsed / 60, (int)elapsed % 60, gain);
+    { int bw = SW - 2, fill = song->nord > 0 ? (int)((double)bw * (o + 1) / song->nord + 0.5) : 0;
+      for (int k = 0; k < bw; k++) put(1 + k, 3, k < fill ? 0xDC : 0xFA, ATTR(k < fill ? C_LCYAN : C_DGREY, C_BLACK)); }
+    int top = 5, bot = SH - 2;
+    switch (gview) { case 1: t_pattern(top, bot, p, r); break; case 2: t_song(top, bot, tn); break; case 3: t_keys(top); break; default: t_channels(top, bot, tn); break; }
+    fillrow(SH - 1, ATTR(C_BLACK, C_GREY));
+    { static const char *const T[4] = { "F1 Channels", "F2 Pattern", "F3 Song", "F4 Keys" }; int x = 1;
+      for (int v = 0; v < 4; v++) { int a = v == gview ? ATTR(C_WHITE, C_BLUE) : ATTR(C_BLACK, C_GREY); text(x, SH - 1, a, T[v], -1); x += (int)strlen(T[v]) + 2; }
+      textf(x + 2, SH - 1, ATTR(C_BLACK, C_GREY), "M mode %dx%d   ESC stop   Left/Right order   +/- gain", SW, SH); }
     show();
 }
-
-/* ---------------- one song ---------------- */
 static void status(const char *msg) { cls(ATTR(C_GREY, C_BLACK)); text(2, 2, ATTR(C_WHITE, C_BLACK), msg, -1); show(); }
 static void progress(int i, int n, unsigned long kb) {
     static double last; double w = now(); if (i < n && w - last < 0.1) return; last = w;
@@ -719,14 +832,14 @@ static int play_song(const char *path, const char *name) {      /* 0 = ok, 1 = c
     gname = name; gplay_t0 = now(); gview = 0; pv_ch0 = 0; cu_o = cu_p = cu_r = -1; memset(ch_note, 0, sizeof ch_note); memset(ch_fx, 0, sizeof ch_fx); free(smp_t); smp_t = calloc(song->nsmp + 2, sizeof *smp_t);
     double t = now(), t0 = t, lastshow = 0; long ticks = 0; int ended = 0;
     while (1) {
-        if (kbhit()) { int k = getkey(); if (k == K_Escape) break; if (k == K_Right) itp_hw_seek(pl, 1); if (k == K_Left) itp_hw_seek(pl, -1); if (gmode && k >= K_F1 && k <= K_F8) { gview = k - K_F1; gst = -1; } if (gmode && k == K_PageDown) pv_ch0 += PV_N; if (gmode && k == K_PageUp) pv_ch0 -= PV_N; if (gmode && k == 'g') gamma_set(ggamma - 0.1); if (gmode && k == 'G') gamma_set(ggamma + 0.1); if (k == '+' || k == '=') gain *= 1.12; if (k == '-') gain /= 1.12; if (gain > 3) gain = 3; if (gain < 0.05) gain = 0.05; }
+        if (kbhit()) { int k = getkey(); if (k == K_Escape) break; if (!gmode && (k == 'm' || k == 'M')) textmode_next(); if (k == K_Right) itp_hw_seek(pl, 1); if (k == K_Left) itp_hw_seek(pl, -1); if (k >= K_F1 && k <= K_F8 && (gmode || k <= K_F1 + 3)) { gview = k - K_F1; gst = -1; } if (k == K_PageDown) pv_ch0 += gmode ? PV_N : tv_n; if (k == K_PageUp) pv_ch0 -= gmode ? PV_N : tv_n; if (gmode && k == 'g') gamma_set(ggamma - 0.1); if (gmode && k == 'G') gamma_set(ggamma + 0.1); if (k == '+' || k == '=') gain *= 1.12; if (k == '-') gain /= 1.12; if (gain > 3) gain = 3; if (gain < 0.05) gain = 0.05; }
         double tk0 = now();
         if (!itp_hw_tick(pl)) { ended = 1; break; }
         if (tick_voices()) break;
         int tempo = itp_hw_tempo(pl); int tl = RATE * 5 / (tempo * 2);
         itp_hw_advance(pl, tl);
         record_exp();
-        ticks++; if (gmode) cells_update();
+        ticks++; cells_update();
 #ifdef MAXTICKS
         if (ticks >= MAXTICKS) break;
 #endif
