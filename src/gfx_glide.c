@@ -40,11 +40,12 @@ static void tex_init(void) {
     static uint8_t rom[4096]; dosmemget((unsigned)r.x.es * 16 + r.x.bp, sizeof rom, rom);
     int any = 0; for (int i = 0; i < 4096; i++) any |= rom[i];
     if (!any) return;
-    for (int c = 0; c < 256; c++) for (int y = 0; y < 16; y++) for (int x = 0; x < 8; x++)
-        atlas[(c / 32 * 16 + y) * 256 + (c % 32) * 8 + x] = (rom[c * 16 + y] >> (7 - x)) & 1 ? 255 : 0;
+    /* characters 32..126 in slots of 16 x 32 texels (the glyph 8 x 16 in the top left corner, the rest transparent): a glyph is one triangle twice its size, the quad fits in it */
+    for (int c = 32; c < 127; c++) for (int y = 0; y < 16; y++) for (int x = 0; x < 8; x++)
+        atlas[(((c - 32) / 16) * 32 + y) * 256 + ((c - 32) % 16) * 16 + x] = (rom[c * 16 + y] >> (7 - x)) & 1 ? 255 : 0;
     for (int y = 0; y < 64; y++) for (int x = 0; x < 64; x++) {
         double d = sqrt((x - 31.5) * (x - 31.5) + (y - 31.5) * (y - 31.5)) / 32.0, v = d >= 1 ? 0 : (1 - d) * (1 - d);
-        atlas[(128 + y) * 256 + x] = (uint8_t)(v * 255 + 0.5);
+        atlas[(192 + y) * 256 + x] = (uint8_t)(v * 255 + 0.5);
     }
     tinfo.smallLod = 0; tinfo.largeLod = 0; tinfo.aspect = 3; tinfo.format = 2; tinfo.data = flat_lin(atlas);       /* LOD 256, 1:1, ALPHA_8 */
     uint32_t addr = CALL("_GRTEXMINADDRESS@4", 0);
@@ -247,7 +248,7 @@ void gfx_glow(int cx, int cy, int r, uint32_t rgb, int a) {         /* a soft ro
     if (!is_open) return;
     if (!tex_ok) { int old = add_flag; gfx_blend(1); gfx_rect_a(cx - r / 2, cy - r / 2, r, r, rgb, a / 3); gfx_blend(old); if (!old) apply_mode(0); return; }
     apply_mode(1); tex_on();
-    tquad((float)(cx - r), (float)(cy - r), (float)(cx + r), (float)(cy + r), 0.5f, 128.5f, 63.5f, 191.5f, rgb, a);
+    tquad((float)(cx - r), (float)(cy - r), (float)(cx + r), (float)(cy + r), 0.5f, 192.5f, 63.5f, 255.5f, rgb, a);
     tex_off(); apply_mode(add_flag ? 1 : 0);
 }
 int gfx_text_w(double scale, const char *s) { return (int)(strlen(s) * 8 * scale + 0.5); }
@@ -256,11 +257,16 @@ int gfx_text(int x, int y, double scale, uint32_t rgb, int a, const char *s) {
     if (!is_open || !tex_ok) return w;
     apply_mode(0); tex_on();
     float gw = (float)(8 * scale), gh = (float)(16 * scale);
+    static Vtx q[3];
+    for (int i = 0; i < 3; i++) { setc(&q[i], rgb, a); q[i].oow = 1.0f; q[i].tmu[2] = 1.0f; }
     for (int i = 0; s[i]; i++) {
-        unsigned c = (unsigned char)s[i]; if (c == ' ') continue;
-        float s0 = (float)((c % 32) * 8), t0 = (float)((c / 32) * 16);
+        unsigned c = (unsigned char)s[i]; if (c == ' ') continue; if (c < 32 || c > 126) c = '?';
+        float s0 = (float)(((c - 32) % 16) * 16) + 0.1f, t0 = (float)(((c - 32) / 16) * 32) + 0.5f;
         float x0 = (float)x + i * gw, y0 = (float)y;
-        tquad(x0, y0, x0 + gw, y0 + gh, s0 + 0.1f, t0 + 0.5f, s0 + 7.9f, t0 + 15.5f, rgb, a);
+        q[0].x = x0; q[0].y = y0; q[0].tmu[0] = s0; q[0].tmu[1] = t0;
+        q[1].x = x0 + 2 * gw; q[1].y = y0; q[1].tmu[0] = s0 + 15.6f; q[1].tmu[1] = t0;
+        q[2].x = x0; q[2].y = y0 + 2 * gh; q[2].tmu[0] = s0; q[2].tmu[1] = t0 + 30.0f;
+        CALL("_GRDRAWTRIANGLE@12", flat_lin(&q[0]), flat_lin(&q[1]), flat_lin(&q[2]));
     }
     tex_off();
     return w;

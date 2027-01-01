@@ -393,8 +393,8 @@ static void cells_update(void) {            /* the notes and effects of the row 
 
 #define V_TOP 98            /* the views start here and end at V_BOT */
 #define V_BOT 442
-#define PV_R 24             /* rows of the pattern view */
-#define PV_N 10              /* channels of the pattern view */
+#define PV_R 20             /* rows of the pattern view */
+#define PV_N 7              /* channels of the pattern view */
 #define SV_R 22             /* sample rows of the song view (two columns) */
 #define MX_CHUNKS 8
 static double ews_ang, ews_act;
@@ -450,24 +450,24 @@ static void view_pattern(int stage) {
     int o = fo_, p = fp_, r = fr_, nch = view_nch(); (void)o;
     int valid = p >= 0 && p < song->npat, nrows = valid && song->pat[p] ? song->rows[p] : 64;
     int ch0 = pv_ch0; if (ch0 >= nch) ch0 = ((nch - 1) / PV_N) * PV_N; if (ch0 < 0) ch0 = 0; pv_ch0 = ch0;
-    const int y0 = V_TOP + 16, rh = 13;
+    const int y0 = V_TOP + 20, rh = 16;
     if (stage == 1) {
         char b[16]; gfx_text(24, V_TOP, 0.75, 0x4D5980, 255, "ROW");
-        for (int k = 0; k < PV_N && ch0 + k < nch; k++) { snprintf(b, sizeof b, "%02d", ch0 + k + 1); gfx_text(24 + 28 + k * 56, V_TOP, 0.75, PAL_VC[(ch0 + k) % 3], 255, b); }
+        for (int k = 0; k < PV_N && ch0 + k < nch; k++) { snprintf(b, sizeof b, "CH %02d", ch0 + k + 1); gfx_text(24 + 40 + k * 80, V_TOP, 0.75, PAL_VC[(ch0 + k) % 3], 255, b); }
         if (nch > PV_N) { snprintf(b, sizeof b, "%d/%d", ch0 / PV_N + 1, (nch + PV_N - 1) / PV_N); gfx_text(616 - gfx_text_w(0.75, b), V_TOP, 0.75, 0x4D5980, 255, b); }
         return;
     }
     int k = stage - 2, row = r - PV_R / 2 + k, y = y0 + k * rh;
     if (row < 0 || row >= nrows) return;
-    if (row == r) gfx_rrect(20, y - 1, 596, rh, 3, 0x3DE0FF, 38, 0x3DE0FF, 38);
-    char b[16]; snprintf(b, sizeof b, "%03d", row); gfx_text(24, y, 0.75, row == r ? 0xEBF0FF : (row % 4 == 0 ? 0x8594BD : 0x4D5980), 255, b);
+    if (row == r) gfx_rrect(20, y - 1, 600, rh, 3, 0x3DE0FF, 38, 0x3DE0FF, 38);
+    char b[16]; snprintf(b, sizeof b, "%03d", row); gfx_text(24, y, 1.0, row == r ? 0xEBF0FF : (row % 4 == 0 ? 0x8594BD : 0x4D5980), 255, b);
     if (!valid || !song->pat[p]) return;
     for (int c = 0; c < PV_N && ch0 + c < nch; c++) {
-        const ITCell *cell = &song->pat[p][(size_t)row * 64 + ch0 + c]; int x = 24 + 28 + c * 56;
+        const ITCell *cell = &song->pat[p][(size_t)row * 64 + ch0 + c]; int x = 24 + 40 + c * 80;
         char nb[4], fb[4]; cell_note(cell, nb); cell_fx3(cell, fb);
-        if (nb[0]) gfx_text(x, y, 0.75, row == r ? 0xFFFFFF : 0xDCE2F5, 255, nb);
-        if (cell->has & IT_HAS_INST) { char ib[4]; snprintf(ib, sizeof ib, "%02d", cell->inst % 100); gfx_text(x + 20, y, 0.75, 0x8594BD, 255, ib); }
-        if (fb[0]) { int cls = (cell->has & IT_HAS_CMD) ? fx_class(cell) : 1; gfx_text(x + 34, y, 0.75, FXCOL[cls < 6 ? cls : 5], 255, fb); }
+        if (nb[0]) gfx_text(x, y, 1.0, row == r ? 0xFFFFFF : 0xDCE2F5, 255, nb);
+        if (cell->has & IT_HAS_INST) { char ib[4]; snprintf(ib, sizeof ib, "%02d", cell->inst % 100); gfx_text(x + 28, y, 1.0, 0x8594BD, 255, ib); }
+        if (fb[0]) { int cls = (cell->has & IT_HAS_CMD) ? fx_class(cell) : 1; gfx_text(x + 50, y, 1.0, FXCOL[cls < 6 ? cls : 5], 255, fb); }
     }
 }
 static void view_song(int stage) {
