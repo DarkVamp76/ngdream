@@ -296,7 +296,7 @@ static void fillrow(int y, int attr) { for (int x = 0; x < SW; x++) put(x, y, ' 
 /* Text modes: the VESA text modes of the card (VBE function 4F01h tells columns and rows; 132x60 and the like), plus the VGA modes 80x25 and 80x50 (8x8 font).
  * The screen is written straight to B8000h, so the size comes from the mode list and not from the BIOS data area. */
 typedef struct { int id, cols, rows; } TMode;      /* id: VBE mode number, 0 = mode 3 (80x25), -1 = mode 3 with the 8x8 font (80x50) */
-static TMode tmodes[40]; static int ntm, tmi = -1;
+static TMode tmodes[40]; static int ntm, tmi = -1, prev_ok;
 #include <go32.h>
 static int vbe_call(int ax, int bx, int cx, uint32_t buf, __dpmi_regs *r) {
     memset(r, 0, sizeof *r); r->x.ax = ax; r->x.bx = bx; r->x.cx = cx; r->x.es = buf >> 4; r->x.di = buf & 15; __dpmi_int(0x10, r); return r->x.ax == 0x4F;
@@ -339,10 +339,21 @@ static void textmode3(int hide_cursor) {
     if (tmi < 0) tmi = 0;
     if (textmode_set_id(tmodes[tmi].id)) { tmi = 0; textmode_set_id(0); }    /* the card did not take the mode: back to 80x25 */
     SW = tmodes[tmi].cols; SH = tmodes[tmi].rows;
+    prev_ok = 0;
     __dpmi_regs r; memset(&r, 0, sizeof r); r.h.ah = 1; r.x.cx = hide_cursor ? 0x2000 : 0x0607; __dpmi_int(0x10, &r);
 }
 static void textmode_next(void) { tmodes_probe(); tmi = (tmi + 1) % ntm; textmode3(1); }    /* key M: the next size */
-static void show(void) { dosmemput(scr, (size_t)SW * SH * 2, 0xB8000); }
+static uint16_t scr_prev[SMAX_W * SMAX_H];
+static void show(void) {             /* only the changed cells go to the text memory (one run per row) */
+    if (!prev_ok) { dosmemput(scr, (size_t)SW * SH * 2, 0xB8000); memcpy(scr_prev, scr, (size_t)SW * SH * 2); prev_ok = 1; return; }
+    for (int y = 0; y < SH; y++) {
+        uint16_t *a = scr + y * SW, *b = scr_prev + y * SW; int f = 0, l = SW - 1;
+        while (f < SW && a[f] == b[f]) f++;
+        if (f == SW) continue;
+        while (l > f && a[l] == b[l]) l--;
+        dosmemput(a + f, (size_t)(l - f + 1) * 2, 0xB8000 + ((size_t)y * SW + f) * 2); memcpy(b + f, a + f, (size_t)(l - f + 1) * 2);
+    }
+}
 #else
 static void textmode3(int hide_cursor) { (void)hide_cursor; }
 static void textmode_next(void) {}
@@ -725,62 +736,66 @@ static const uint8_t TXFX[6] = { C_DGREY, C_YELLOW, C_LCYAN, C_LMAGENTA, C_LRED,
 static int tv_n = 6;                                  /* pattern view: channels shown (set by the drawing) */
 
 /* ---- spectrum: the card mixes, so the CPU has no output signal. We rebuild ~11.6 ms of the mix from the loudest voice of each channel (sample x gain, read at the voice's own pitch) and run an FFT over it. An approximation, not a measurement. ---- */
-#define SP_ON 0      /* the spectrum under the F1 bars: built, switched off until the scopes are done */
+#define SP_ON 1
 #define SPN 512
-static double sp_re[SPN], sp_im[SPN], sp_val[128], sp_pk[128], sp_pkh[128];
+static double sp_re[SPN], sp_im[SPN], sp_val[2][128];
 static void sp_fft(void) {
-    for (int i = 1, j = 0; i < SPN; i++) { int bit = SPN >> 1; for (; j & bit; bit >>= 1) j ^= bit; j ^= bit; if (i < j) { double t = sp_re[i]; sp_re[i] = sp_re[j]; sp_re[j] = t; } }
+    for (int i = 1, j = 0; i < SPN; i++) { int bit = SPN >> 1; for (; j & bit; bit >>= 1) j ^= bit; j ^= bit; if (i < j) { double t = sp_re[i]; sp_re[i] = sp_re[j]; sp_re[j] = t; t = sp_im[i]; sp_im[i] = sp_im[j]; sp_im[j] = t; } }
     for (int len = 2; len <= SPN; len <<= 1) {
         double ang = -6.283185307179586 / len, wr = cos(ang), wi = sin(ang);
         for (int i = 0; i < SPN; i += len) { double cr = 1, ci = 0;
             for (int k = 0; k < len / 2; k++) {
-                double ur = sp_re[i + k], ui = sp_im[i + k], vr = sp_re[i + k + len / 2] * cr - sp_im[i + k + len / 2] * ci, vi = sp_re[i + k + len / 2] * ci + sp_im[i + k + len / 2] * cr;
+                double ur = sp_re[i + k], ui = sp_im[i + k], xr = sp_re[i + k + len / 2], xi = sp_im[i + k + len / 2], vr = xr * cr - xi * ci, vi = xr * ci + xi * cr;
                 sp_re[i + k] = ur + vr; sp_im[i + k] = ui + vi; sp_re[i + k + len / 2] = ur - vr; sp_im[i + k + len / 2] = ui - vi;
                 double t = cr * wr - ci * wi; ci = cr * wi + ci * wr; cr = t; } }
     }
 }
 static int sp_tick;
-static void sp_update(int nch, int nb) {             /* fills sp_val[0..nb-1] with 0..1 (log frequency 40 Hz .. 16 kHz, -66 .. -6 dB) */
+/* One complex FFT gives both sides: left in the real part, right in the imaginary part, split afterwards. Levels: 0..1 for -66 .. -6 dB, log frequency 80 Hz .. 16 kHz. */
+static void sp_update(int nch, int nb) {
     memset(sp_re, 0, sizeof sp_re); memset(sp_im, 0, sizeof sp_im);
     for (int ch = 0; ch < nch; ch++) {
         const ITHwVoice *v = &scv[ch];
         if (scgain[ch] < 1e-4 || !v->smp || !v->smp->data || v->smp->len < 2) continue;
-        double g = scgain[ch] * gain;
-        for (int j = 0; j < SPN; j++) sp_re[j] += smp_at(v, v->pos + j * v->step) * g;
+        double el, er; eff_gains(v, &el, &er); el *= gain; er *= gain;
+        for (int j = 0; j < SPN; j++) { double w = smp_at(v, v->pos + j * v->step); sp_re[j] += w * el; sp_im[j] += w * er; }
     }
-    for (int j = 0; j < SPN; j++) sp_re[j] *= 0.5 - 0.5 * cos(6.283185307179586 * j / (SPN - 1));     /* Hann window */
+    for (int j = 0; j < SPN; j++) { double h = 0.5 - 0.5 * cos(6.283185307179586 * j / (SPN - 1)); sp_re[j] *= h; sp_im[j] *= h; }
     sp_fft();
+    static double mag[2][SPN / 2 + 1];
+    for (int k = 0; k <= SPN / 2; k++) { int n = (SPN - k) & (SPN - 1);
+        double ar = (sp_re[k] + sp_re[n]) / 2, ai = (sp_im[k] - sp_im[n]) / 2, br = (sp_im[k] + sp_im[n]) / 2, bi = (sp_re[n] - sp_re[k]) / 2;
+        mag[0][k] = hypot(ar, ai); mag[1][k] = hypot(br, bi); }
     double binhz = (double)RATE / SPN;
-    for (int b = 0; b < nb; b++) {
-        double f0 = 40.0 * pow(400.0, (double)b / nb), f1 = 40.0 * pow(400.0, (double)(b + 1) / nb), m = 0;
-        double x0 = f0 / binhz, x1 = f1 / binhz;
-        if (x1 - x0 < 1.0) { double xc = (x0 + x1) / 2; int i0 = (int)xc; if (i0 > SPN / 2 - 2) i0 = SPN / 2 - 2; double fr = xc - i0, a = hypot(sp_re[i0], sp_im[i0]), c = hypot(sp_re[i0 + 1], sp_im[i0 + 1]); m = a + (c - a) * fr; }
-        else for (int i = (int)x0; i <= (int)x1 && i < SPN / 2; i++) { double a = hypot(sp_re[i], sp_im[i]); if (a > m) m = a; }
-        m = m * 4.0 / SPN;                                  /* about the sine amplitude, Hann-corrected */
-        double db = m > 1e-9 ? 20.0 * log10(m) : -99.0;
-        double val = (db + 66.0) / 60.0; val = val < 0 ? 0 : val > 1 ? 1 : val;
-        if (val > sp_val[b]) sp_val[b] += (val - sp_val[b]) * 0.8; else sp_val[b] -= 0.05; if (sp_val[b] < 0) sp_val[b] = 0;
-        if (sp_val[b] >= sp_pk[b]) { sp_pk[b] = sp_val[b]; sp_pkh[b] = 12; } else if (sp_pkh[b] > 0) sp_pkh[b]--; else { sp_pk[b] -= 0.02; if (sp_pk[b] < sp_val[b]) sp_pk[b] = sp_val[b]; }
+    for (int sd = 0; sd < 2; sd++) for (int b = 0; b < nb; b++) {
+        double f0 = 80.0 * pow(200.0, (double)b / nb), f1 = 80.0 * pow(200.0, (double)(b + 1) / nb), m = 0, x0 = f0 / binhz, x1 = f1 / binhz;
+        if (x1 - x0 < 1.0) { double xc = (x0 + x1) / 2; int i0 = (int)xc; if (i0 > SPN / 2 - 2) i0 = SPN / 2 - 2; double fr = xc - i0; m = mag[sd][i0] + (mag[sd][i0 + 1] - mag[sd][i0]) * fr; }
+        else for (int i = (int)x0; i <= (int)x1 && i < SPN / 2; i++) if (mag[sd][i] > m) m = mag[sd][i];
+        m = m * 4.0 / SPN;
+        double db = m > 1e-9 ? 20.0 * log10(m) : -99.0, val = (db + 66.0) / 60.0; val = val < 0 ? 0 : val > 1 ? 1 : val;
+        if (val > sp_val[sd][b]) sp_val[sd][b] += (val - sp_val[sd][b]) * 0.8; else sp_val[sd][b] -= 0.05; if (sp_val[sd][b] < 0) sp_val[sd][b] = 0;
     }
 }
-static void t_spectrum(int top, int h, int nch) {    /* h rows from top; half blocks give 2 levels per row */
-    int nb = (SW - 2) / 2; if (nb > 120) nb = 120; if (nb < 8) return;
+static void t_spectrum(int top, int h, int nch) {    /* h rows: left on top, right below; half blocks give 2 levels per row; green / cyan / blue by height like the Open Cubic Player */
+    int nb = (SW - 2) / 2; if (nb > 127) nb = 127; if (nb < 8) return;
     if ((sp_tick++ & 1) == 0) sp_update(nch, nb);
-    int x0 = 1 + (SW - 2 - nb * 2) / 2, levels = h * 2;
-    for (int b = 0; b < nb; b++) {
-        int lv = (int)(sp_val[b] * levels + 0.5), pk = (int)(sp_pk[b] * levels + 0.5);
-        for (int r = 0; r < h; r++) {
-            int y = top + h - 1 - r, lo = r * 2, ch2 = 0x20, col = C_BLACK;
-            double q = (double)(r + 1) / h; col = q > 0.8 ? C_LRED : q > 0.55 ? C_YELLOW : C_LGREEN;
-            if (lv >= lo + 2) ch2 = 0xDB; else if (lv == lo + 1) ch2 = 0xDC;
-            if (ch2 == 0x20 && pk > 0 && (pk - 1) / 2 == r) { ch2 = (pk - 1) % 2 ? 0xDF : 0xDC; col = C_WHITE; }
-            for (int k = 0; k < 2; k++) put(x0 + b * 2 + k, y, ch2, ATTR(col, C_BLACK));
+    int hh = (h - 1) / 2, x0 = 1 + (SW - 2 - nb * 2) / 2, levels = hh * 2;
+    if (hh < 2) return;
+    text(1, top, ATTR(C_DGREY, C_BLACK), "L", 1); text(1, top + hh + 1, ATTR(C_DGREY, C_BLACK), "R", 1);
+    for (int sd = 0; sd < 2; sd++) { int base = top + sd * (hh + 1);
+        for (int b = 0; b < nb; b++) {
+            int lv = (int)(sp_val[sd][b] * levels + 0.5);
+            for (int r = 0; r < hh; r++) {
+                int y = base + hh - 1 - r, lo = r * 2, c = 0x20; double q = (double)(r + 1) / hh; int col = q > 0.66 ? C_LBLUE : q > 0.33 ? C_LCYAN : C_LGREEN;
+                if (lv >= lo + 2) c = 0xDB; else if (lv == lo + 1) c = 0xDC;
+                for (int k = 0; k < 2; k++) put(x0 + b * 2 + k, y, c, ATTR(col, C_BLACK));
+            }
         }
     }
 }
 static void t_channels(int top, int bot, double now_t) {
     int nch = view_nch(), R = bot - top + 1;
-    int sph = SP_ON && R >= 30 ? (R / 3 > 16 ? 16 : R / 3) : 0;      /* rows of the spectrum at the bottom */
+    int sph = SP_ON && R >= 30 ? (R / 3 > 25 ? 25 : R / 3) : 0;      /* rows of the spectrum at the bottom */
     if (sph) { t_spectrum(bot - sph + 1, sph, nch); bot -= sph + 1; R = bot - top + 1; }
     int cols = (nch + R - 1) / R; if (cols < 1) cols = 1; if (cols > 4) cols = 4;
     int rows = (nch + cols - 1) / cols, colw = SW / cols;
