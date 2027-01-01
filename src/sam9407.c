@@ -78,10 +78,16 @@ int sam_voice_main(int v, int r, int l) { return c1(0x57, v) || sam_dat(r) || sa
 int sam_voice_aux(int v, int r, int l)  { return c1(0x59, v) || sam_dat(r) || sam_dat(l) ? -1 : 0; }
 int sam_voice_pitch(int v, int p) { return c1(0x58, v) || sam_dat(p & 255) || sam_dat((p >> 8) & 255) ? -1 : 0; }
 int sam_voice_filter(int v, int q, int fc) { return c1(0x5A, v) || sam_dat(q) || sam_dat(fc) ? -1 : 0; }
-int sam_voice_pos(int v, uint32_t *w) {
-    int b[5];   /* answer: bank, offset LSB, mid, high, ack (measured on the real card) */
+int sam_voice_posraw(int v, int *b) {      /* the 5 answer bytes as they come (for experiments) */
     if (c1(0x5C, v)) return -1;
     for (int i = 0; i < 5; i++) { b[i] = sam_get(); if (b[i] < 0) { sam_drain(); return -1; } }
-    *w = ((uint32_t)b[0] << 18) | (uint32_t)b[1] | ((uint32_t)b[2] << 8) | ((uint32_t)(b[3] & 3) << 16);
+    return 0;
+}
+int sam_voice_pos(int v, uint32_t *w) {
+    int b[5];
+    if (c1(0x5C, v)) return -1;
+    for (int i = 0; i < 5; i++) { b[i] = sam_get(); if (b[i] < 0) { sam_drain(); return -1; } }
+    /* measured on the real card (TFTEST): 00, bank, offset LSB, offset mid, offset bits 17..16 */
+    *w = ((uint32_t)(b[1] & 255) << 18) | (uint32_t)b[2] | ((uint32_t)b[3] << 8) | ((uint32_t)(b[4] & 3) << 16);
     return 0;
 }
