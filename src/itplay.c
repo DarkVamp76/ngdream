@@ -351,17 +351,18 @@ static int font_load(int first, int n, int h, const uint8_t *data) {      /* INT
 static void scfont_load(void) {     /* 36 glyphs: a full-width bar over the levels lo..hi (0 = top .. 7 = bottom) of the 8 steps of a character row: the scope traces get the pixel resolution of the screen */
     uint16_t w = 0; dosmemget(0x485, 2, &w); int h = w;
     if (h < 8 || h > 32) { scfont = -1; return; }
-    uint8_t g[36 * 32]; int n = 0;
+    uint8_t g[44 * 32]; int n = 0;
     for (int lo = 0; lo < 8; lo++) for (int hi = lo; hi < 8; hi++) { sp_idx[lo][hi] = n; for (int pz = 0; pz < h; pz++) { int lv = pz * 8 / h; g[n * h + pz] = (lv >= lo && lv <= hi) ? 0xFF : 0; } n++; }
-    if (font_load(0x80, 36, h, g)) { scfont = -1; return; }
+    for (int lo = 0; lo < 8; lo++) { for (int pz = 0; pz < h; pz++) g[n * h + pz] = (pz * 8 / h >= lo) ? 0x7E : 0; n++; }      /* glyphs 36..43: bars from the bottom up to level lo, 6 pixels wide (the spectrum) */
+    if (font_load(0x80, 44, h, g)) { scfont = -1; return; }
     scfont = 1; scfont_ch = h;
 }
 static void scfont_restore(void) {  /* the BIOS glyphs 80h..A3h back (read from the ROM font) */
     if (scfont != 1) return; scfont = 0;
     int bh = scfont_ch == 8 ? 3 : scfont_ch == 14 ? 2 : scfont_ch == 16 ? 6 : 0; if (!bh) return;
     __dpmi_regs r; memset(&r, 0, sizeof r); r.x.ax = 0x1130; r.h.bh = (uint8_t)bh; __dpmi_int(0x10, &r);
-    uint32_t ptr = ((uint32_t)r.x.es << 4) + r.x.bp; uint8_t buf[36 * 32]; dosmemget(ptr + 0x80 * scfont_ch, (size_t)36 * scfont_ch, buf);
-    font_load(0x80, 36, scfont_ch, buf);
+    uint32_t ptr = ((uint32_t)r.x.es << 4) + r.x.bp; uint8_t buf[44 * 32]; dosmemget(ptr + 0x80 * scfont_ch, (size_t)44 * scfont_ch, buf);
+    font_load(0x80, 44, scfont_ch, buf);
 }
 static void textmode_next(void) { tmodes_probe(); tmi = (tmi + 1) % ntm; textmode3(1); }    /* key M: the next size */
 static uint16_t scr_prev[SMAX_W * SMAX_H];
@@ -759,8 +760,8 @@ static int tv_n = 6;                                  /* pattern view: channels 
 
 /* ---- spectrum: the card mixes, so the CPU has no output signal. We rebuild ~11.6 ms of the mix from the loudest voice of each channel (sample x gain, read at the voice's own pitch) and run an FFT over it. An approximation, not a measurement. ---- */
 #define SP_ON 1
-#define SPN 512
-static double sp_re[SPN], sp_im[SPN], sp_val[2][128];
+#define SPN 1024
+static double sp_re[SPN], sp_im[SPN], sp_val[2][256];
 static void sp_fft(void) {
     for (int i = 1, j = 0; i < SPN; i++) { int bit = SPN >> 1; for (; j & bit; bit >>= 1) j ^= bit; j ^= bit; if (i < j) { double t = sp_re[i]; sp_re[i] = sp_re[j]; sp_re[j] = t; t = sp_im[i]; sp_im[i] = sp_im[j]; sp_im[j] = t; } }
     for (int len = 2; len <= SPN; len <<= 1) {
@@ -782,6 +783,7 @@ static void sp_update(int nch, int nb) {
         double el, er; eff_gains(v, &el, &er); el *= gain; er *= gain;
         for (int j = 0; j < SPN; j++) { double w = smp_at(v, v->pos + j * v->step); sp_re[j] += w * el; sp_im[j] += w * er; }
     }
+    { double mr = 0, mi = 0; for (int j = 0; j < SPN; j++) { mr += sp_re[j]; mi += sp_im[j]; } mr /= SPN; mi /= SPN; for (int j = 0; j < SPN; j++) { sp_re[j] -= mr; sp_im[j] -= mi; } }     /* no DC: a sample that does not sit on zero would fill the lowest bands */
     for (int j = 0; j < SPN; j++) { double h = 0.5 - 0.5 * cos(6.283185307179586 * j / (SPN - 1)); sp_re[j] *= h; sp_im[j] *= h; }
     sp_fft();
     static double mag[2][SPN / 2 + 1];
@@ -790,7 +792,7 @@ static void sp_update(int nch, int nb) {
         mag[0][k] = hypot(ar, ai); mag[1][k] = hypot(br, bi); }
     double binhz = (double)RATE / SPN;
     for (int sd = 0; sd < 2; sd++) for (int b = 0; b < nb; b++) {
-        double f0 = 80.0 * pow(200.0, (double)b / nb), f1 = 80.0 * pow(200.0, (double)(b + 1) / nb), m = 0, x0 = f0 / binhz, x1 = f1 / binhz;
+        double f0 = 16000.0 * pow((double)b / nb, 2.2), f1 = 16000.0 * pow((double)(b + 1) / nb, 2.2), m = 0, x0 = f0 / binhz, x1 = f1 / binhz;
         if (x1 - x0 < 1.0) { double xc = (x0 + x1) / 2; int i0 = (int)xc; if (i0 > SPN / 2 - 2) i0 = SPN / 2 - 2; double fr = xc - i0; m = mag[sd][i0] + (mag[sd][i0 + 1] - mag[sd][i0]) * fr; }
         else for (int i = (int)x0; i <= (int)x1 && i < SPN / 2; i++) if (mag[sd][i] > m) m = mag[sd][i];
         m = m * 4.0 / SPN;
@@ -798,19 +800,20 @@ static void sp_update(int nch, int nb) {
         if (val > sp_val[sd][b]) sp_val[sd][b] += (val - sp_val[sd][b]) * 0.8; else sp_val[sd][b] -= 0.05; if (sp_val[sd][b] < 0) sp_val[sd][b] = 0;
     }
 }
-static void t_spectrum(int top, int h, int nch) {    /* h rows: left on top, right below; half blocks give 2 levels per row; green / cyan / blue by height like the Open Cubic Player */
-    int nb = (SW - 2) / 2; if (nb > 127) nb = 127; if (nb < 8) return;
+static void t_spectrum(int top, int h, int nch) {    /* h rows: left on top, right below; one band per column; with the user font 8 levels per row, else half blocks; green / cyan / blue by height like the Open Cubic Player */
+    int nb = SW - 2; if (nb > 250) nb = 250; if (nb < 8) return;
     if ((sp_tick++ & 1) == 0) sp_update(nch, nb);
-    int hh = (h - 1) / 2, x0 = 1 + (SW - 2 - nb * 2) / 2, levels = hh * 2;
+    int hh = (h - 1) / 2, x0 = 1 + (SW - 2 - nb) / 2, per = scfont == 1 ? 8 : 2, levels = hh * per;
     if (hh < 2) return;
-    text(1, top, ATTR(C_DGREY, C_BLACK), "L", 1); text(1, top + hh + 1, ATTR(C_DGREY, C_BLACK), "R", 1);
+    text(0, top, ATTR(C_DGREY, C_BLACK), "L", 1); text(0, top + hh + 1, ATTR(C_DGREY, C_BLACK), "R", 1);
     for (int sd = 0; sd < 2; sd++) { int base = top + sd * (hh + 1);
         for (int b = 0; b < nb; b++) {
             int lv = (int)(sp_val[sd][b] * levels + 0.5);
             for (int r = 0; r < hh; r++) {
-                int y = base + hh - 1 - r, lo = r * 2, c = 0x20; double q = (double)(r + 1) / hh; int col = q > 0.66 ? C_LBLUE : q > 0.33 ? C_LCYAN : C_LGREEN;
-                if (lv >= lo + 2) c = 0xDB; else if (lv == lo + 1) c = 0xDC;
-                for (int k = 0; k < 2; k++) put(x0 + b * 2 + k, y, c, ATTR(col, C_BLACK));
+                int y = base + hh - 1 - r, c = 0x20; double q = (double)(r + 1) / hh; int col = q > 0.66 ? C_LBLUE : q > 0.33 ? C_LCYAN : C_LGREEN;
+                if (per == 8) { int rem = lv - r * 8; if (rem >= 8) c = 0x80 + 36; else if (rem > 0) c = 0x80 + 36 + (8 - rem); }
+                else { int lo = r * 2; if (lv >= lo + 2) c = 0xDB; else if (lv == lo + 1) c = 0xDC; }
+                put(x0 + b, y, c, ATTR(col, C_BLACK));
             }
         }
     }
@@ -944,7 +947,7 @@ static void draw_play(const char *name, double elapsed) {
     { int bw = SW - 2, fill = song->nord > 0 ? (int)((double)bw * (o + 1) / song->nord + 0.5) : 0;
       for (int k = 0; k < bw; k++) put(1 + k, 3, k < fill ? 0xDC : 0xFA, ATTR(k < fill ? C_LCYAN : C_DGREY, C_BLACK)); }
     int top = 5, bot = SH - 2;
-    if (gview == 4) { if (!scfont) scfont_load(); } else if (scfont == 1) scfont_restore();
+    if (gview == 4 || (gview == 0 && SP_ON)) { if (!scfont) scfont_load(); } else if (scfont == 1) scfont_restore();
     switch (gview) { case 1: t_pattern(top, bot, p, r); break; case 2: t_song(top, bot, tn); break; case 3: t_keys(top); break; case 4: t_scopes(top, bot); break; default: t_channels(top, bot, tn); break; }
     fillrow(SH - 1, ATTR(C_BLACK, C_GREY));
     { static const char *const T[5] = { "F1 Channels", "F2 Pattern", "F3 Song", "F4 Keys", "F5 Scopes" }; int x = 1;
