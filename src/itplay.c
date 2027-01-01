@@ -241,9 +241,6 @@ static void record_exp(void) {      /* after the engine moved the positions on: 
  * Without making up for that every live update sets the voice back by some samples, 50 to 275 times a second. tf_memt / tf_wrt are running averages of the real durations. */
 static uint32_t tf_later(uint32_t pos, const ITHwVoice *h, double extra) {
     if (!tf_lat) return pos;
-#ifdef SIMCARD
-    if (getenv("TFLAT") && !atoi(getenv("TFLAT"))) return pos;
-#endif
     double d = (TFCLOCK() - tf_tread + extra) * RATE * h->step; if (d < 0 || d > 4000) d = 0;
     uint32_t n = pos + (uint32_t)d;
     if (h->loop && n >= h->le && h->le > h->ls) n = h->ls + (n - h->le) % (h->le - h->ls);
@@ -258,9 +255,6 @@ static int tf_mem(int v, uint32_t st, uint32_t ls, uint32_t le) {
  * body, enough for the tick. The next tick hands the voice back to the sample file at the place where the card really is.
  * Returns 1 = the voice was handled here, 0 = the normal path, -1 = card error. */
 static int tf_voice(int i, const ITHwVoice *h, Slot *s, int newv) {
-#ifdef SIMCARD
-    if (getenv("TFVB") && atoi(getenv("TFVB")) == 0) return 0;
-#endif
     const SmpMem *mm = &mem[h->smp - song->smp]; const int8_t *blob = (const int8_t *)h->smp->data; uint32_t blen = h->smp->len;
     if (!vb_base) return 0;
     uint32_t LS, LE; tfp_hw_loop(tp, i, &LS, &LE);
@@ -358,7 +352,10 @@ static int tick_voices(void) {
             if (tp && lchg) {                                   /* TFMX: loops that move every tick (AddBegin / AddLen) */
                 int wrapped = h[i].pos < s->prev - 0.5;
                 long dls = (long)h[i].ls - (long)s->ls, dle = (long)h[i].le - (long)s->le;
-                if (tf_mode == 0) { if (labs(dls) <= 32 && labs(dle) <= 32) lchg = 0; }       /* hold: small changes are ignored, the card keeps the old loop */
+                if (tf_mode == 0) {                                   /* hold: small changes are ignored, the card keeps the old loop */
+                    if (labs(dls) <= 32 && labs(dle) <= 32) lchg = 0;
+                    else if (dle == 0 && h[i].pos + h[i].step * tf_tl * 1.5 + 2 < (double)h[i].le) lchg = 0;     /* a new loop start only matters when the voice gets to the end of its segment: do not restart in the middle of a tone, wait for the wrap */
+                }
                 else if (tf_mode == 1 && s->le == h[i].le && !wrapped) lchg = 0;                              /* restart: the new loop start is taken over when the voice wraps */
             }
             int restart = s->smp != h[i].smp || s->gen != h[i].gen || s->loop != h[i].loop || lchg
@@ -1170,6 +1167,7 @@ static int play_song(const char *path, const char *name) {      /* 0 = ok, 1 = c
         ts = tfmx_load(buf, (size_t)n, sb, (size_t)ns, &err); free(sb);
         if (ts) { int idx[32]; int k = tfmx_subsongs(ts, idx, 32); if (k < 1) { k = 1; idx[0] = 0; } tf_n = k; tf_cur = 0;
 #ifdef SIMCARD
+            if (getenv("TFMODE")) tf_mode = atoi(getenv("TFMODE")); if (getenv("TFBUF")) tf_vb = atoi(getenv("TFBUF")); if (getenv("TFLAG")) tf_lat = atoi(getenv("TFLAG"));
             { extern unsigned long long xplay_mute; if (getenv("TFMUTE")) xplay_mute = strtoull(getenv("TFMUTE"), 0, 0); }
             if (getenv("TFSUB")) { tf_cur = atoi(getenv("TFSUB")); if (tf_cur >= k) tf_cur = 0; }
 #endif
