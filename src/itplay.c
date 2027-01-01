@@ -905,8 +905,8 @@ static void t_pattern(int top, int bot, int p, int r) {
     int valid = p >= 0 && p < song->npat && song->pat[p], nrows = valid ? song->rows[p] : 64, R = bot - top;
     text(1, top, ATTR(C_DGREY, C_BLACK), "ROW", -1);
     for (int c = 0; c < n && ch0 + c < nch; c++) {
-        int x = 5 + c * cw; textf(x, top, ATTR(C_LCYAN, C_BLACK), "CH %02d", ch0 + c + 1);
-        if (wide) { text(x + oi, top, ATTR(C_DGREY, C_BLACK), "ins", -1); text(x + ov, top, ATTR(C_DGREY, C_BLACK), "vol", -1); text(x + of, top, ATTR(C_DGREY, C_BLACK), "fx", -1); text(x + cw - 1, top, ATTR(C_DGREY, C_BLACK), "\xB3", -1); }
+        int x = 5 + c * cw; if (wide) textf(x, top, ATTR(C_LCYAN, C_BLACK), "%02d", ch0 + c + 1); else textf(x, top, ATTR(C_LCYAN, C_BLACK), "CH %02d", ch0 + c + 1);      /* the wide tiers have the column labels next to the number */
+        if (wide) { text(x + oi, top, ATTR(C_DGREY, C_BLACK), "in", -1); text(x + ov, top, ATTR(C_DGREY, C_BLACK), "vol", -1); text(x + of, top, ATTR(C_DGREY, C_BLACK), "fx", -1); text(x + cw - 1, top, ATTR(C_DGREY, C_BLACK), "\xB3", -1); }
     }
     if (nch > n) textf(SW - 8, top, ATTR(C_DGREY, C_BLACK), "%d/%d", ch0 / n + 1, (nch + n - 1) / n);
     for (int k = 0; k < R; k++) {
