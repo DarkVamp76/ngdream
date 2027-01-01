@@ -719,6 +719,7 @@ static void draw_play_stage(int stage) {
             gfx_text(x, 451, 0.75, v == gview ? 0xEBF0FF : VIEWOK[v] ? 0x8594BD : 0x3A4566, 255, b);
             x += w + 14;
         }
+        { int w = gfx_text_w(0.75, "F10 Text"); gfx_rrect(616 - w - 5, 448, w + 10, 16, 4, 0x6BE07A, 46, 0x6BE07A, 46); gfx_text(616 - w, 451, 0.75, 0xB8F5C0, 255, "F10 Text"); }     /* back to the text screen */
         return;
     }
     if (stage > view_stages()) { gfx_end(); return; }
