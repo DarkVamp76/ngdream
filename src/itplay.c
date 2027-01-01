@@ -271,6 +271,8 @@ static void cls(int attr) { for (int i = 0; i < SW * SH; i++) scr[i] = (uint16_t
 static void put(int x, int y, int ch, int attr) { if (x >= 0 && x < SW && y >= 0 && y < SH) scr[y * SW + x] = (uint16_t)(attr << 8 | (ch & 255)); }
 static int text_get(int x, int y) { return x >= 0 && x < SW && y >= 0 && y < SH ? scr[y * SW + x] & 255 : 0; }
 /* ---- setup, kept in NGDREAM.CFG next to the program: text mode (0x0 = the largest one the card has), the view a song starts in (text mode / 3dfx), graphics on or off ---- */
+static void setup_screen(void);
+static int scfont, scfont_ch, sp_idx[8][8];        /* scope font: 1 = loaded, -1 = not possible on this BIOS */
 static int cfg_cols, cfg_rows, cfg_vt, cfg_vg, cfg_goff; static char cfg_path[300] = "NGDREAM.CFG";
 static void cfg_load(const char *exe) {
     const char *sl = exe ? strrchr(exe, '/') : NULL; const char *bs = exe ? strrchr(exe, '\\') : NULL; if (bs > sl) sl = bs;
@@ -339,8 +341,27 @@ static void textmode3(int hide_cursor) {
     if (tmi < 0) tmi = 0;
     if (textmode_set_id(tmodes[tmi].id)) { tmi = 0; textmode_set_id(0); }    /* the card did not take the mode: back to 80x25 */
     SW = tmodes[tmi].cols; SH = tmodes[tmi].rows;
-    prev_ok = 0;
+    prev_ok = 0; if (scfont == 1) scfont = 0;
     __dpmi_regs r; memset(&r, 0, sizeof r); r.h.ah = 1; r.x.cx = hide_cursor ? 0x2000 : 0x0607; __dpmi_int(0x10, &r);
+}
+static int font_load(int first, int n, int h, const uint8_t *data) {      /* INT 10h AX=1100h: user font, geometry untouched */
+    if (n * h > 16384) return -1; dosmemput(data, (size_t)n * h, __tb);
+    __dpmi_regs r; memset(&r, 0, sizeof r); r.x.ax = 0x1100; r.h.bh = (uint8_t)h; r.h.bl = 0; r.x.cx = n; r.x.dx = first; r.x.es = __tb >> 4; r.x.bp = __tb & 15; __dpmi_int(0x10, &r); return 0;
+}
+static void scfont_load(void) {     /* 36 glyphs: a full-width bar over the levels lo..hi (0 = top .. 7 = bottom) of the 8 steps of a character row: the scope traces get the pixel resolution of the screen */
+    uint16_t w = 0; dosmemget(0x485, 2, &w); int h = w;
+    if (h < 8 || h > 32) { scfont = -1; return; }
+    uint8_t g[36 * 32]; int n = 0;
+    for (int lo = 0; lo < 8; lo++) for (int hi = lo; hi < 8; hi++) { sp_idx[lo][hi] = n; for (int pz = 0; pz < h; pz++) { int lv = pz * 8 / h; g[n * h + pz] = (lv >= lo && lv <= hi) ? 0xFF : 0; } n++; }
+    if (font_load(0x80, 36, h, g)) { scfont = -1; return; }
+    scfont = 1; scfont_ch = h;
+}
+static void scfont_restore(void) {  /* the BIOS glyphs 80h..A3h back (read from the ROM font) */
+    if (scfont != 1) return; scfont = 0;
+    int bh = scfont_ch == 8 ? 3 : scfont_ch == 14 ? 2 : scfont_ch == 16 ? 6 : 0; if (!bh) return;
+    __dpmi_regs r; memset(&r, 0, sizeof r); r.x.ax = 0x1130; r.h.bh = (uint8_t)bh; __dpmi_int(0x10, &r);
+    uint32_t ptr = ((uint32_t)r.x.es << 4) + r.x.bp; uint8_t buf[36 * 32]; dosmemget(ptr + 0x80 * scfont_ch, (size_t)36 * scfont_ch, buf);
+    font_load(0x80, 36, scfont_ch, buf);
 }
 static void textmode_next(void) { tmodes_probe(); tmi = (tmi + 1) % ntm; textmode3(1); }    /* key M: the next size */
 static uint16_t scr_prev[SMAX_W * SMAX_H];
@@ -357,6 +378,7 @@ static void show(void) {             /* only the changed cells go to the text me
 #else
 static void textmode3(int hide_cursor) { (void)hide_cursor; }
 static void textmode_next(void) {}
+static void scfont_load(void) { scfont = -1; } static void scfont_restore(void) {}
 static void show(void) { ScreenUpdate(scr); }
 #endif
 
@@ -841,6 +863,16 @@ static void t_scopes(int top, int bot) {             /* F5 in the text mode: one
         double span = v->step * 700.0, g = scgain[ch] / 0.12; if (g > 1) g = 1;
         double stp = span / 300.0; if (stp < 1) stp = 1; double start = v->pos;
         for (double j = 0; j < 300; j++) { double idx = v->pos + j * stp; if (smp_at(v, idx - stp) < 0 && smp_at(v, idx) >= 0) { start = idx; break; } }
+        if (scfont == 1) {                           /* the pixel version: 8 levels per character row */
+            int lv8 = th * 8, m8 = lv8 / 2, pv = -1; double am = (lv8 - 1) / 2.0; uint8_t cl = glv[ch] > 0.5 ? C_WHITE : VC[ch % 3];
+            for (int x = 0; x < tw; x++) {
+                int y = m8 - (int)floor(smp_at(v, start + span * x / (tw - 1)) * g * am + 0.5); if (y < 0) y = 0; if (y > lv8 - 1) y = lv8 - 1;
+                int a2 = pv < 0 ? y : pv, b2 = y; if (a2 > b2) { int t2 = a2; a2 = b2; b2 = t2; }
+                for (int r = a2 / 8; r <= b2 / 8; r++) { int lo = r == a2 / 8 ? a2 % 8 : 0, hi = r == b2 / 8 ? b2 % 8 : 7; put(tx + x, ty + r, 0x80 + sp_idx[lo][hi], ATTR(cl, C_BLACK)); }
+                pv = y;
+            }
+            continue;
+        }
         int lev = th * 2, c0 = lev / 2, prev = -1; double amp = (lev - 1) / 2.0;
         uint8_t col = glv[ch] > 0.5 ? C_WHITE : VC[ch % 3];
         for (int x = 0; x < tw; x++) {
@@ -912,11 +944,12 @@ static void draw_play(const char *name, double elapsed) {
     { int bw = SW - 2, fill = song->nord > 0 ? (int)((double)bw * (o + 1) / song->nord + 0.5) : 0;
       for (int k = 0; k < bw; k++) put(1 + k, 3, k < fill ? 0xDC : 0xFA, ATTR(k < fill ? C_LCYAN : C_DGREY, C_BLACK)); }
     int top = 5, bot = SH - 2;
+    if (gview == 4) { if (!scfont) scfont_load(); } else if (scfont == 1) scfont_restore();
     switch (gview) { case 1: t_pattern(top, bot, p, r); break; case 2: t_song(top, bot, tn); break; case 3: t_keys(top); break; case 4: t_scopes(top, bot); break; default: t_channels(top, bot, tn); break; }
     fillrow(SH - 1, ATTR(C_BLACK, C_GREY));
     { static const char *const T[5] = { "F1 Channels", "F2 Pattern", "F3 Song", "F4 Keys", "F5 Scopes" }; int x = 1;
       for (int v = 0; v < 5; v++) { int a = v == gview ? ATTR(C_WHITE, C_BLUE) : ATTR(C_BLACK, C_GREY); text(x, SH - 1, a, T[v], -1); x += (int)strlen(T[v]) + 2; }
-      textf(x + 2, SH - 1, ATTR(C_BLACK, C_GREY), "M mode %dx%d   ESC stop   Left/Right order   +/- gain", SW, SH); }
+      textf(x + 2, SH - 1, ATTR(C_BLACK, C_GREY), "S setup   M mode %dx%d   ESC stop   Left/Right order   +/- gain", SW, SH); }
     show();
 }
 static void status(const char *msg) { cls(ATTR(C_GREY, C_BLACK)); text(2, 2, ATTR(C_WHITE, C_BLACK), msg, -1); show(); }
@@ -990,7 +1023,7 @@ static int play_song(const char *path, const char *name) {      /* 0 = ok, 1 = c
     gname = name; gplay_t0 = now(); gview = gmode ? cfg_vg : cfg_vt; pv_ch0 = 0; cu_o = cu_p = cu_r = -1; memset(ch_note, 0, sizeof ch_note); memset(ch_fx, 0, sizeof ch_fx); free(smp_t); smp_t = calloc(song->nsmp + 2, sizeof *smp_t);
     double t = now(), t0 = t, lastshow = 0; long ticks = 0; int ended = 0;
     while (1) {
-        if (kbhit()) { int k = getkey(); if (k == K_Escape) break; if (!gmode && (k == 'm' || k == 'M')) textmode_next(); if (k == K_Right) eng_seek(1); if (k == K_Left) eng_seek(-1); if (k >= K_F1 && k <= K_F8 && (gmode || k <= K_F1 + 4)) { gview = k - K_F1; gst = -1; } if (k == K_PageDown) pv_ch0 += gmode ? PV_N : tv_n; if (k == K_PageUp) pv_ch0 -= gmode ? PV_N : tv_n; if (gmode && k == 'g') gamma_set(ggamma - 0.1); if (gmode && k == 'G') gamma_set(ggamma + 0.1); if (k == '+' || k == '=') gain *= 1.12; if (k == '-') gain /= 1.12; if (gain > 3) gain = 3; if (gain < 0.05) gain = 0.05; }
+        if (kbhit()) { int k = getkey(); if (k == K_Escape) break; if (!gmode && (k == 'm' || k == 'M')) textmode_next(); if (!gmode && (k == 's' || k == 'S')) { setup_screen(); t = now(); lastshow = 0; } if (k == K_Right) eng_seek(1); if (k == K_Left) eng_seek(-1); if (k >= K_F1 && k <= K_F8 && (gmode || k <= K_F1 + 4)) { gview = k - K_F1; gst = -1; } if (k == K_PageDown) pv_ch0 += gmode ? PV_N : tv_n; if (k == K_PageUp) pv_ch0 -= gmode ? PV_N : tv_n; if (gmode && k == 'g') gamma_set(ggamma - 0.1); if (gmode && k == 'G') gamma_set(ggamma + 0.1); if (k == '+' || k == '=') gain *= 1.12; if (k == '-') gain /= 1.12; if (gain > 3) gain = 3; if (gain < 0.05) gain = 0.05; }
         double tk0 = now();
         if (!eng_tick()) { ended = 1; break; }
         if (tick_voices()) break;
@@ -1015,7 +1048,7 @@ static int play_song(const char *path, const char *name) {      /* 0 = ok, 1 = c
         if (sf) { fprintf(sf, "%s: %ld ticks, %.1f s, frames %ld (%.1f per s), mean frame time %.0f ms, late ticks %ld (max %.0f ms), gamma %.2f\n", name, ticks, now() - t0, gframes, gframes / (now() - t0), gframes ? 1000.0 * gdraw_total / gframes : 0.0, glate, glate_max * 1000, ggamma); fclose(sf); }
         gfx_close(); gmode = 0; textmode3(1);
     }
-    song_free(); free(mem); mem = NULL;
+    scfont_restore();     song_free(); free(mem); mem = NULL;
     if (fail) { message("card command timeout - run the init tool again"); return 1; }
     (void)ended;
     return 0;
