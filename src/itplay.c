@@ -728,17 +728,20 @@ static void draw_play_stage(int stage) {
     switch (gview) { case 0: view_channels(stage); break; case 1: view_pattern(stage); break; case 2: view_song(stage); break; case 3: view_keys(); break; case 4: view_scopes(stage); break; case 7: view_mixer(stage); break; default: view_soon(); break; }
 }
 
+/* the log lines of a song are collected in RAM and written to ITLOG.TXT when the song is over: a disk write during the playback stalled the tick loop for about half a second now and then */
+static char lgbuf[160 * 1024]; static size_t lgn;
+static void lg_add(const char *fmt, ...) __attribute__((format(printf, 1, 2)));
+static void lg_add(const char *fmt, ...) { if (lgn + 600 > sizeof lgbuf) return; va_list ap; va_start(ap, fmt); int n = vsnprintf(lgbuf + lgn, 600, fmt, ap); va_end(ap); if (n > 0) lgn += n < 600 ? n : 599; }
+static void lg_flush(void) { if (!lgn) return; FILE *f = fopen("ITLOG.TXT", "a"); if (f) { fwrite(lgbuf, 1, lgn, f); fclose(f); } lgn = 0; }
 /* a log line per second in ITLOG.TXT: what the tick loop and the drawing cost */
 static long lg_pend;
 static double lg_tick, lg_tickmax, lg_slice, lg_s0, lg_ch, lg_wait, lg_framewall, lg_framemax; static long lg_ticks, lg_s0n, lg_chn, lg_frames, lg_late; static double lg_latemax, lg_last;
 static void lg_write(double el, int tempo) {
     double dt = now() - lg_last; if (dt <= 0) return;
-    FILE *f = fopen("ITLOG.TXT", "a");
-    if (f) {
-        fprintf(f, "%6.1fs tempo %3d  ticks/s %5.1f (want %5.1f)  tick %5.2f ms (max %5.1f)  frames/s %5.2f  frame %5.0f ms (max %5.0f)  stage0 %5.2f ms  channel %5.2f ms  drawing %3.0f%%  idle %3.0f%%  late %ld (max %.0f ms)  waiting for the card %ld\n",
+    {
+        lg_add("%6.1fs tempo %3d  ticks/s %5.1f (want %5.1f)  tick %5.2f ms (max %5.1f)  frames/s %5.2f  frame %5.0f ms (max %5.0f)  stage0 %5.2f ms  channel %5.2f ms  drawing %3.0f%%  idle %3.0f%%  late %ld (max %.0f ms)  waiting for the card %ld\n",
                 el, tempo, lg_ticks / dt, tempo * 0.4, lg_ticks ? 1000.0 * lg_tick / lg_ticks : 0.0, lg_tickmax * 1000, lg_frames / dt, lg_frames ? 1000.0 * lg_framewall / lg_frames : 0.0, lg_framemax * 1000,
                 lg_s0n ? 1000.0 * lg_s0 / lg_s0n : 0.0, lg_chn ? 1000.0 * lg_ch / lg_chn : 0.0, 100.0 * lg_slice / dt, 100.0 * (lg_wait - lg_slice) / dt, lg_late, lg_latemax * 1000, lg_pend);
-        fclose(f);
     }
     lg_tick = lg_tickmax = lg_slice = lg_s0 = lg_ch = lg_wait = lg_framewall = lg_framemax = 0; lg_ticks = lg_s0n = lg_chn = lg_frames = lg_late = 0; lg_latemax = 0; lg_pend = 0; lg_last = now();
 }
@@ -990,13 +993,13 @@ static void progress(int i, int n, unsigned long kb) {
 }
 static void message(const char *msg) { status(msg); text(2, 4, ATTR(C_DGREY, C_BLACK), "press a key", -1); show(); getkey(); }
 static void stall_log(const char *what, double d, double at) {      /* a section of the play loop took more than 100 ms: where and how long */
-    FILE *lf = fopen("ITLOG.TXT", "a"); if (lf) { fprintf(lf, "  STALL %.0f ms in: %s (at %.1f s)\n", d * 1000, what, at); fclose(lf); }
+    lg_add("  STALL %.0f ms in: %s (at %.1f s)\n", d * 1000, what, at);
 }
 static void gfx_toggle(void) {
     if (gmode) { gfx_close(); gmode = 0; textmode3(1); gview = cfg_vt; }
     else { if (gfx_open(gfx_ovl)) { message(gfx_error()); return; } gmode = 1; ews_init(); gamma_load(); gfx_gamma(ggamma); gview = cfg_vg; }
     gst = -1; pv_ch0 = 0;
-    { FILE *lf = fopen("ITLOG.TXT", "a"); if (lf) { fprintf(lf, "---- switched to %s\n", gmode ? "3dfx graphics" : "text screen"); fclose(lf); } }
+    lg_add("---- switched to %s\n", gmode ? "3dfx graphics" : "text screen");
 }
 
 static void stop_all(void) {
@@ -1096,6 +1099,7 @@ static int play_song(const char *path, const char *name) {      /* 0 = ok, 1 = c
     }
     scfont_restore();     song_free(); free(mem); mem = NULL;
     if (fail) { message("card command timeout - run the init tool again"); return 1; }
+    lg_flush();
     play_ended = ended && now() - t0 > 1.0;
     if (rep_dirty) { cfg_save(); rep_dirty = 0; }
     return 0;
