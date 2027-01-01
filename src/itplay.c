@@ -1028,13 +1028,26 @@ static int play_song(const char *path, const char *name) {      /* 0 = ok, 1 = c
         if (xs) {
             if (n > 0x30 && !memcmp(buf + 0x2C, "SCRM", 4)) r = xs3m_load(xs, buf, (size_t)n);
             else if (n > 80 && !memcmp(buf, "Extended Module: ", 17)) r = xxm_load(xs, buf, (size_t)n);
+            else if (dbm_probe(buf, (size_t)n)) r = xdbm_load(xs, buf, (size_t)n);          /* the same order as the ngPlayer */
+            else if (mdl_probe(buf, (size_t)n)) r = xmdl_load(xs, buf, (size_t)n);
+            else if (psm_probe(buf, (size_t)n)) r = xpsm_load(xs, buf, (size_t)n);
+            else if (far_probe(buf, (size_t)n)) r = xfar_load(xs, buf, (size_t)n);
+            else if (sfx_probe(buf, (size_t)n)) r = xsfx_load(xs, buf, (size_t)n);
+            else if (amf_probe(buf, (size_t)n)) r = xamf_load(xs, buf, (size_t)n);
+            else if (dsm_probe(buf, (size_t)n)) r = xdsm_load(xs, buf, (size_t)n);
+            else if (asylum_probe(buf, (size_t)n)) r = xasylum_load(xs, buf, (size_t)n);
+            else if (mtm_probe(buf, (size_t)n)) r = xmtm_load(xs, buf, (size_t)n);
+            else if (s669_probe(buf, (size_t)n)) r = xs669_load(xs, buf, (size_t)n);
+            else if (ult_probe(buf, (size_t)n)) r = xult_load(xs, buf, (size_t)n);
+            else if (ptm_probe(buf, (size_t)n)) r = xptm_load(xs, buf, (size_t)n);
+            else if (stm_probe(buf, (size_t)n)) r = xstm_load(xs, buf, (size_t)n);
             else if (ismod(path)) r = xmod_load(xs, buf, (size_t)n);
         }
         if (!r) { ngp_it_tables_init(); xp = xplay_new(xs, RATE); song = xadapt_build(xs); }
         if (!song) { if (xp) xplay_free(xp); xp = NULL; if (xs) { if (!r) xsong_free(xs); free(xs); } xs = NULL; }
     }
     free(buf);
-    if (!song) { message("not a module this player knows (IT, S3M, XM, MOD) - or out of memory"); return 0; }
+    if (!song) { message("not a module this player knows (IT, S3M, XM, MOD, 669, PTM, MTM, FAR, ULT, STM, SFX, DSM, AMF, PSM, DBM, MDL) - or out of memory"); return 0; }
     free(was_stereo); was_stereo = calloc(song->nsmp + 1, 1);
     for (int i = 1; i <= song->nsmp; i++) {        /* stereo samples are mixed down to mono: one card voice instead of two */
         ITSmp *m = &song->smp[i];
@@ -1115,7 +1128,12 @@ static int cmpent(const void *a, const void *b) {
     if (x->isdir != y->isdir) return y->isdir - x->isdir;
     return strcasecmp(x->name, y->name);
 }
-static int isit(const char *n) { size_t l = strlen(n); return l > 3 && (!strcasecmp(n + l - 3, ".it") || !strcasecmp(n + l - 4, ".s3m") || !strcasecmp(n + l - 3, ".xm") || !strcasecmp(n + l - 4, ".mod")); }
+static int isit(const char *n) {         /* the files the browser lists: the formats this player knows (the engine is chosen by the contents, see play_song) */
+    static const char *const E[] = { ".it", ".s3m", ".xm", ".mod", ".nst", ".669", ".ptm", ".mtm", ".far", ".ult", ".stm", ".sfx", ".dsm", ".amf", ".psm", ".dbm", ".mdl" };
+    size_t l = strlen(n); if (l < 4) return 0;
+    for (unsigned i = 0; i < sizeof E / sizeof *E; i++) { size_t k = strlen(E[i]); if (l > k && !strcasecmp(n + l - k, E[i])) return 1; }
+    return 0;
+}
 
 static int it_channels(const char *path) {         /* the channels an IT file really uses: the highest channel with any note data in the patterns */
     FILE *f = fopen(path, "rb"); if (!f) return 0;
@@ -1222,7 +1240,7 @@ static int browse(char *out, int outsz) {                   /* 1 = file chosen, 
             text(2, 4 + i, a, e->name, 27);
             if (e->isdir) text(30, 4 + i, a, "<DIR>", -1); else { textf(30, 4 + i, a, "%9ld", e->size); if (e->nch) textf(41, 4 + i, a, "%2d ch", e->nch); }
         }
-        if (!nents) text(2, 4, ATTR(C_DGREY, C_BLACK), "(no .IT .S3M .XM .MOD files here)", -1);
+        if (!nents) text(2, 4, ATTR(C_DGREY, C_BLACK), "(no module files of a known format here)", -1);
         fillrow(SH - 1, ATTR(C_BLACK, C_GREY)); text(1, SH - 1, ATTR(C_BLACK, C_GREY), "Up/Down/PgUp/PgDn  Enter play/open  Backspace up  Tab drive  S setup  ESC quit", -1);
         show();
         int k = getkey();
