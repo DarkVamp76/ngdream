@@ -889,15 +889,17 @@ static void t_scopes(int top, int bot) {             /* F5 in the text mode: one
     }
 }
 static void t_pattern(int top, int bot, int p, int r) {
-    int nch = view_nch(), wide = 0, cw = 11;
-    { int want = nch < 8 ? nch : 8; if ((SW - 6) / 15 >= want) { wide = 1; cw = 15; } }        /* wide: note, instrument, volume and effect in separate columns */
+    int nch = view_nch(), wide = 0, cw = 11, oi = 4, ov = 7, of = 7;
+    { static const int TW[3] = { 11, 15, 18 }; int fit = (SW - 6) / nch, want = nch < 8 ? nch : 8, tier = 0;     /* the widest tier in which all channels fit, else the widest with 8 channels: few channels (MOD) get more room than 64 (IT) */
+      for (int t = 2; t >= 1; t--) if (fit >= TW[t] || (SW - 6) / TW[t] >= want) { tier = t; break; }
+      cw = TW[tier]; wide = tier > 0; if (tier == 1) { oi = 4; ov = 7; of = 11; } else if (tier == 2) { oi = 5; ov = 9; of = 14; } }
     int n = (SW - 6) / cw; if (n > nch) n = nch; if (n < 1) n = 1; tv_n = n;
     int ch0 = pv_ch0; if (ch0 >= nch) ch0 = ((nch - 1) / n) * n; if (ch0 < 0) ch0 = 0; pv_ch0 = ch0;
     int valid = p >= 0 && p < song->npat && song->pat[p], nrows = valid ? song->rows[p] : 64, R = bot - top;
     text(1, top, ATTR(C_DGREY, C_BLACK), "ROW", -1);
     for (int c = 0; c < n && ch0 + c < nch; c++) {
         int x = 5 + c * cw; textf(x, top, ATTR(C_LCYAN, C_BLACK), "CH %02d", ch0 + c + 1);
-        if (wide) { text(x + 6, top, ATTR(C_DGREY, C_BLACK), "ins vol fx", -1); text(x + cw - 1, top, ATTR(C_DGREY, C_BLACK), "\xB3", -1); }
+        if (wide) { text(x + oi, top, ATTR(C_DGREY, C_BLACK), "ins", -1); text(x + ov, top, ATTR(C_DGREY, C_BLACK), "vol", -1); text(x + of, top, ATTR(C_DGREY, C_BLACK), "fx", -1); text(x + cw - 1, top, ATTR(C_DGREY, C_BLACK), "\xB3", -1); }
     }
     if (nch > n) textf(SW - 8, top, ATTR(C_DGREY, C_BLACK), "%d/%d", ch0 / n + 1, (nch + n - 1) / n);
     for (int k = 0; k < R; k++) {
@@ -913,11 +915,11 @@ static void t_pattern(int top, int bot, int p, int r) {
             int ncol = cur ? C_WHITE : near ? C_GREY : C_DGREY;
             if (nb[0] == '=' || nb[0] == '^') ncol = C_LRED; else if (nb[0] == '~') ncol = C_YELLOW; else if (nb[0] && near && !cur) ncol = C_WHITE;
             if (nb[0]) text(x, y, ATTR(ncol, bg), nb, -1); else text(x, y, ATTR(C_DGREY, bg), "\xFA\xFA\xFA", -1);
-            if (cell->has & IT_HAS_INST) textf(x + 4, y, ATTR(near ? C_LCYAN : C_CYAN, bg), "%02d", cell->inst % 100); else text(x + 4, y, ATTR(C_DGREY, bg), "\xFA\xFA", -1);
+            if (cell->has & IT_HAS_INST) textf(x + oi, y, ATTR(near ? C_LCYAN : C_CYAN, bg), "%02d", cell->inst % 100); else text(x + oi, y, ATTR(C_DGREY, bg), "\xFA\xFA", -1);
             if (wide) {
                 ITCell cv = *cell, cf = *cell; cv.has &= ~IT_HAS_CMD; cf.has &= ~IT_HAS_VOL; cell_fx3(&cv, vb); cell_fx3(&cf, fb);
-                if (vb[0]) text(x + 7, y, ATTR(vb[0] == 'v' ? (near ? C_LGREEN : C_GREEN) : vb[0] == 'p' ? C_LMAGENTA : C_YELLOW, bg), vb, -1); else text(x + 7, y, ATTR(C_DGREY, bg), "\xFA\xFA\xFA", -1);
-                if (fb[0]) { int cls = fx_class(&cf); text(x + 11, y, ATTR(TXFX[cls < 6 ? cls : 5], bg), fb, -1); } else text(x + 11, y, ATTR(C_DGREY, bg), "\xFA\xFA\xFA", -1);
+                if (vb[0]) text(x + ov, y, ATTR(vb[0] == 'v' ? (near ? C_LGREEN : C_GREEN) : vb[0] == 'p' ? C_LMAGENTA : C_YELLOW, bg), vb, -1); else text(x + ov, y, ATTR(C_DGREY, bg), "\xFA\xFA\xFA", -1);
+                if (fb[0]) { int cls = fx_class(&cf); text(x + of, y, ATTR(TXFX[cls < 6 ? cls : 5], bg), fb, -1); } else text(x + of, y, ATTR(C_DGREY, bg), "\xFA\xFA\xFA", -1);
                 put(x + cw - 1, y, 0xB3, ATTR(C_DGREY, bg));
             } else {
                 cell_fx3(cell, fb);
