@@ -25,6 +25,7 @@
 #include "gfx.h"
 #include "ews3d.h"
 #include "xadapt.h"
+#include "../core/tfmx.h"
 
 #define NSLOT 192
 #define TAIL 16u                 /* zero words behind every sample: one-shots loop over them */
@@ -36,7 +37,7 @@ typedef struct { uint32_t base, baser; int up; } SmpMem;          /* word addres
 
 typedef struct {                  /* what the card voice of an engine slot was last told */
     int hw[2];                    /* card voices (-1 = none); [1] only for stereo samples */
-    const ITSmp *smp; unsigned gen; double exp; uint32_t ls, le; int loop, pp;
+    const ITSmp *smp; unsigned gen; double exp; uint32_t ls, le; int loop, pp; double prev;
     int vol, ml[2], mr[2], pitch;
 } Slot;
 
@@ -44,17 +45,28 @@ static ITSong *song; static ITPlayer *pl; static SmpMem *mem;
 /* The engine of the loaded song: the IT engine (pl), or the engine of an XSong (xp: MOD, S3M, XM); `song` is the ITSong the rest of the player works with
  * (for an XSong the adapter of xadapt.c). */
 static XSong *xs; static XPlayer *xp;
+/* TFMX (Amiga, two files: mdat + smpl): tp is the engine, `song` holds the whole sample file as one sample (see tf_build_song); there is no pattern display yet. */
+static TfmxSong *ts; static TfmxPlayer *tp; static double tfacc;
 int xplay_pos(const XPlayer *p, int *ord, int *row);
 void ngp_it_tables_init(void);
-static int eng_tick(void) { return xp ? xplay_hw_tick(xp) : itp_hw_tick(pl); }
-static int eng_tempo(void) { return xp ? xplay_hw_tempo(xp) : itp_hw_tempo(pl); }
-static void eng_advance(int n) { if (xp) xplay_hw_advance(xp, n); else itp_hw_advance(pl, n); }
-static int eng_seek(int dir) { return xp ? xplay_hw_seek(xp, dir) : itp_hw_seek(pl, dir); }
+static int eng_tick(void) { return tp ? tfp_hw_tick(tp) : xp ? xplay_hw_tick(xp) : itp_hw_tick(pl); }
+static int eng_tempo(void) { return tp ? tfp_hw_tempo(tp) : xp ? xplay_hw_tempo(xp) : itp_hw_tempo(pl); }
+static void eng_advance(int n) { if (tp) tfp_hw_advance(tp, n); else if (xp) xplay_hw_advance(xp, n); else itp_hw_advance(pl, n); }
+static int eng_seek(int dir) { return tp ? 0 : xp ? xplay_hw_seek(xp, dir) : itp_hw_seek(pl, dir); }
 static void eng_pos(int *o, int *p, int *r) {
+    if (tp) { *o = 0; *p = 0; *r = tfp_row(tp); return; }
     if (!xp) { itp_pos(pl, o, p, r); return; }
     xplay_pos(xp, o, r); *p = *o >= 0 && *o < xs->nord ? xs->orders[*o] : 0;
 }
 static void eng_get(int slot, ITHwVoice *o) {
+    if (tp) {
+        memset(o, 0, sizeof *o);
+        if (slot >= tfp_voices(tp)) return;
+        XHwVoice v; tfp_hw_get(tp, slot, &v); o->gen = v.gen;
+        if (!v.smp) return;
+        o->smp = &song->smp[1]; o->pos = v.pos; o->step = v.step; o->gl = v.gl; o->gr = v.gr; o->len = v.len; o->ls = v.ls; o->le = v.le; o->loop = v.loop; o->active = v.active;
+        return;
+    }
     if (!xp) { itp_hw_get(pl, slot, o); return; }
     memset(o, 0, sizeof *o);
     if (slot >= 64 || slot >= xs->nch) return;
@@ -250,11 +262,14 @@ static int tick_voices(void) {
             if (s->hw[0] == -2 || s->hw[1] == -2) { fail = 1; return -1; }
             if (configure(i, &h[i], s)) { fail = 1; return -1; }
         } else {
-            int restart = s->smp != h[i].smp || s->gen != h[i].gen || s->loop != h[i].loop || (h[i].loop && (s->ls != h[i].ls || s->le != h[i].le))
+            int lchg = h[i].loop && (s->ls != h[i].ls || s->le != h[i].le);
+            if (tp && lchg && s->le == h[i].le && h[i].pos >= s->prev - 0.5) lchg = 0;     /* TFMX: a loop start that moves every tick (AddBegin) is taken over when the voice wraps, a restart per tick would click */
+            int restart = s->smp != h[i].smp || s->gen != h[i].gen || s->loop != h[i].loop || lchg
                           || (!h[i].pingpong && fabs(s->exp - h[i].pos) > 0.5);
             if (restart) { if (configure(i, &h[i], s)) { fail = 1; return -1; } }
             else if (update(&h[i], s)) { fail = 1; return -1; }
         }
+        s->prev = h[i].pos;
         used_now += (stereo ? 2 : 1) * (iscross(h[i].smp) ? 2 : 1);
     }
     return 0;
@@ -1009,8 +1024,20 @@ static void stop_all(void) {
     for (int i = 0; i < NSLOT; i++) { slot[i].hw[0] = slot[i].hw[1] = -1; slot[i].smp = NULL; }
 }
 
+/* TFMX as an ITSong: the whole sample file is one 8 bit sample (the card plays Paula channels from offsets into it), one empty pattern */
+static ITSong *tf_build_song(const TfmxSong *t, int voices) {
+    ITSong *s = calloc(1, sizeof *s); if (!s) return NULL;
+    snprintf(s->title, sizeof s->title, "%s", t->text[0]);
+    s->nord = 1; s->npat = 1; s->speed = 6; s->tempo = 125; s->flags = 1; s->gv = 128; s->mv = 128; s->nch = voices;
+    s->nsmp = 1; s->smp = calloc(3, sizeof(ITSmp)); s->pat = calloc(1, sizeof(ITCell *)); s->rows = calloc(1, sizeof(int));
+    if (!s->smp || !s->pat || !s->rows) { xadapt_free(s); return NULL; }
+    s->rows[0] = 1; s->pat[0] = calloc(64, sizeof(ITCell)); if (!s->pat[0]) { xadapt_free(s); return NULL; }
+    ITSmp *d = &s->smp[1]; snprintf(d->name, sizeof d->name, "sample file"); d->len = (uint32_t)t->nsmpl; d->le = d->len; d->c5spd = 8363; d->vol = 64; d->gvl = 64; d->data = t->nsmpl ? (void *)t->smpl : NULL;
+    return s;
+}
 static void song_free(void) {
-    if (xs) { xplay_free(xp); xp = NULL; xadapt_free(song); xsong_free(xs); free(xs); xs = NULL; }
+    if (tp) { tfp_free(tp); tp = NULL; xadapt_free(song); tfmx_free(ts); ts = NULL; }
+    else if (xs) { xplay_free(xp); xp = NULL; xadapt_free(song); xsong_free(xs); free(xs); xs = NULL; }
     else { if (pl) itp_free(pl); it_free(song); }
     pl = NULL; song = NULL;
 }
@@ -1022,8 +1049,17 @@ static int play_song(const char *path, const char *name) {      /* 0 = ok, 1 = c
     fseek(f, 0, SEEK_END); long n = ftell(f); fseek(f, 0, SEEK_SET);
     uint8_t *buf = malloc(n); if (!buf || fread(buf, 1, n, f) != (size_t)n) { fclose(f); free(buf); message("read error"); return 0; } fclose(f);
     status("loading ...");
-    int err = 0; song = NULL; xs = NULL; xp = NULL;
-    if (n > 4 && !memcmp(buf, "IMPM", 4)) song = it_load(buf, n, &err);
+    int err = 0; song = NULL; xs = NULL; xp = NULL; tp = NULL; ts = NULL; tfacc = 0;
+    if (tfmx_is_song_name(path)) {                             /* TFMX: mdat.NAME + smpl.NAME or NAME.TFX + NAME.SAM */
+        char sp[300]; int pr = tfmx_partner(path, sp, sizeof sp);
+        if (pr) { free(buf); message("TFMX: the sample file (smpl.NAME / NAME.SAM) is missing"); return 0; }
+        FILE *g = fopen(sp, "rb"); long ns = 0; uint8_t *sb = NULL;
+        if (g) { fseek(g, 0, SEEK_END); ns = ftell(g); fseek(g, 0, SEEK_SET); sb = malloc(ns ? ns : 1); if (!sb || fread(sb, 1, (size_t)ns, g) != (size_t)ns) { free(sb); sb = NULL; } fclose(g); }
+        if (!sb) { free(buf); message("TFMX: cannot read the sample file"); return 0; }
+        ts = tfmx_load(buf, (size_t)n, sb, (size_t)ns, &err); free(sb);
+        if (ts) { int idx[32]; int k = tfmx_subsongs(ts, idx, 32); tp = tfp_new(ts, k > 0 ? idx[0] : 0, RATE); if (tp) song = tf_build_song(ts, tfp_voices(tp)); if (!song) { if (tp) tfp_free(tp); tp = NULL; tfmx_free(ts); ts = NULL; } }
+    }
+    else if (n > 4 && !memcmp(buf, "IMPM", 4)) song = it_load(buf, n, &err);
     else {                                                       /* MOD, S3M and XM: the engines of the ngPlayer with the hardware interface, seen through the adapter */
         xs = calloc(1, sizeof *xs); int r = -1;
         if (xs) {
@@ -1067,7 +1103,7 @@ static int play_song(const char *path, const char *name) {      /* 0 = ok, 1 = c
     memset(slot, 0, sizeof slot); stop_all();
     wanted_peak = stolen_total = stolen_all = stolen_loud = used_now = fail = 0;
     memset(lvl, 0, sizeof lvl); for (int i = 0; i < 64; i++) lvl[i] = -99; memset(panlive, 0, sizeof panlive); memset(glv, 0, sizeof glv); memset(gpk, 0, sizeof gpk); memset(gpkhold, 0, sizeof gpkhold); memset(chpk_acc, 0, sizeof chpk_acc);
-    pl = xs ? NULL : itp_new(song, RATE);
+    pl = xs || tp ? NULL : itp_new(song, RATE);
     gmode = 0; gst = -1; gframes = glate = 0; gdraw_total = glate_max = 0;
     if (gfx_mode != 2) {
         if (!gfx_open(gfx_ovl)) { gmode = 1; ews_init(); gamma_load(); gfx_gamma(ggamma); { double cu, tu, s1, d1, s0, d0; gfx_bench(&cu, &tu); gfx_swaptest(&s1, &d1, 1); gfx_swaptest(&s0, &d0, 0); FILE *lf = fopen("ITLOG.TXT", "a"); if (lf) { fprintf(lf, "---- bench: empty call %.1f us, small rectangle (2 triangles) %.1f us; empty frame with swap interval 1: %.1f ms (done after %.1f ms), interval 0: %.1f ms (done after %.1f ms)\n", cu, tu * 2, s1, d1, s0, d0); fclose(lf); } } }
@@ -1088,7 +1124,8 @@ static int play_song(const char *path, const char *name) {      /* 0 = ok, 1 = c
         STALL("eng_tick");
         if (tick_voices()) break;
         STALL("tick_voices (card)");
-        int tempo = eng_tempo(); int tl = RATE * 5 / (tempo * 2);
+        int tempo = eng_tempo(); int tl = RATE * 5 / (tempo * 2); double dt = 2.5 / tempo;
+        if (tp) { dt = 1.0 / tfp_hw_tick_hz(tp); tfacc += RATE * dt; tl = (int)tfacc; tfacc -= tl; }      /* TFMX ticks are not a whole BPM */
         eng_advance(tl);
         record_exp();
         ticks++; cells_update();
@@ -1096,7 +1133,7 @@ static int play_song(const char *path, const char *name) {      /* 0 = ok, 1 = c
 #ifdef MAXTICKS
         if (ticks >= MAXTICKS) break;
 #endif
-        t += 2.5 / tempo;
+        t += dt;
         double w = now();
         { double c = w - tk0; lg_tick += c; if (c > lg_tickmax) lg_tickmax = c; lg_ticks++; if (w - t > 0.005) { lg_late++; if (w - t > lg_latemax) lg_latemax = w - t; } if (w - lg_last >= 1.0) lg_write(w - t0, tempo); }
         STALL("statistics / log write");
@@ -1129,7 +1166,8 @@ static int cmpent(const void *a, const void *b) {
     if (x->isdir != y->isdir) return y->isdir - x->isdir;
     return strcasecmp(x->name, y->name);
 }
-static int isit(const char *n) {         /* the files the browser lists: the formats this player knows (the engine is chosen by the contents, see play_song) */
+static int isit(const char *n) {
+    if (tfmx_is_song_name(n)) return 1;         /* the files the browser lists: the formats this player knows (the engine is chosen by the contents, see play_song) */
     static const char *const E[] = { ".it", ".s3m", ".xm", ".mod", ".nst", ".669", ".ptm", ".mtm", ".far", ".ult", ".stm", ".sfx", ".dsm", ".amf", ".psm", ".dbm", ".mdl" };
     size_t l = strlen(n); if (l < 4) return 0;
     for (unsigned i = 0; i < sizeof E / sizeof *E; i++) { size_t k = strlen(E[i]); if (l > k && !strcasecmp(n + l - k, E[i])) return 1; }
