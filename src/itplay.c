@@ -23,6 +23,7 @@
 #include "sam9407.h"
 #include "gfx.h"
 #include "ews3d.h"
+#include "xadapt.h"
 
 #define NSLOT 192
 #define TAIL 16u                 /* zero words behind every sample: one-shots loop over them */
@@ -39,6 +40,29 @@ typedef struct {                  /* what the card voice of an engine slot was l
 } Slot;
 
 static ITSong *song; static ITPlayer *pl; static SmpMem *mem;
+/* The engine of the loaded song: the IT engine (pl), or the engine of an XSong (xp: MOD, S3M, XM); `song` is the ITSong the rest of the player works with
+ * (for an XSong the adapter of xadapt.c). */
+static XSong *xs; static XPlayer *xp;
+int xplay_pos(const XPlayer *p, int *ord, int *row);
+void ngp_it_tables_init(void);
+static int eng_tick(void) { return xp ? xplay_hw_tick(xp) : itp_hw_tick(pl); }
+static int eng_tempo(void) { return xp ? xplay_hw_tempo(xp) : itp_hw_tempo(pl); }
+static void eng_advance(int n) { if (xp) xplay_hw_advance(xp, n); else itp_hw_advance(pl, n); }
+static int eng_seek(int dir) { return xp ? xplay_hw_seek(xp, dir) : itp_hw_seek(pl, dir); }
+static void eng_pos(int *o, int *p, int *r) {
+    if (!xp) { itp_pos(pl, o, p, r); return; }
+    xplay_pos(xp, o, r); *p = *o >= 0 && *o < xs->nord ? xs->orders[*o] : 0;
+}
+static void eng_get(int slot, ITHwVoice *o) {
+    if (!xp) { itp_hw_get(pl, slot, o); return; }
+    memset(o, 0, sizeof *o);
+    if (slot >= 64 || slot >= xs->nch) return;
+    XHwVoice v; xplay_hw_get(xp, slot, &v); o->gen = v.gen;
+    int k = xadapt_smp(xs, v.smp); if (!k) return;
+    o->smp = &song->smp[k]; o->pos = v.pos; o->step = v.step; o->gl = v.gl; o->gr = v.gr; o->len = v.len; o->ls = v.ls; o->le = v.le;
+    o->loop = v.loop; o->pingpong = v.pingpong; o->active = v.active;
+}
+
 static Slot slot[NSLOT];
 static int nvoice = 55, freev[64], nfree, vmode[64];   /* vmode: 0 normal, 1 opened as cross-bank voice (samples > 256K words) */
 static double gain = 0.5;
@@ -182,14 +206,14 @@ static double chl[64], chr_[64];   /* per channel: summed left / right gain of i
 static int wanted_peak, stolen_total, stolen_all, stolen_loud, used_now, fail;
 
 static void record_exp(void) {      /* after the engine moved the positions on: what the card voices should be at now */
-    for (int i = 0; i < NSLOT; i++) { ITHwVoice h; itp_hw_get(pl, i, &h); slot[i].exp = h.pos; }
+    for (int i = 0; i < NSLOT; i++) { ITHwVoice h; eng_get(i, &h); slot[i].exp = h.pos; }
 }
 
 static int tick_voices(void) {
     ITHwVoice h[NSLOT]; Cand c[NSLOT]; int nc = 0; char sel[NSLOT] = {0};
     memset(chl, 0, sizeof chl); memset(chr_, 0, sizeof chr_); memset(scgain, 0, sizeof scgain);
     for (int i = 0; i < NSLOT; i++) {
-        itp_hw_get(pl, i, &h[i]);
+        eng_get(i, &h[i]);
         if (h[i].active) { int ch = i < 64 ? i : (h[i].master > 0 ? h[i].master - 1 : -1); if (ch >= 0 && ch < 64) { double el, er; if (smp_t) smp_t[h[i].smp - song->smp] = now(); eff_gains(&h[i], &el, &er); chl[ch] += el; chr_[ch] += er; double pk = smp_peak(&h[i]) * (el > er ? el : er); if (pk > chpk_acc[ch]) chpk_acc[ch] = pk; if ((el > er ? el : er) > scgain[ch]) { scgain[ch] = el > er ? el : er; scv[ch] = h[i]; } } }
         if (h[i].active && (h[i].gl != 0 || h[i].gr != 0) && mem[h[i].smp - song->smp].up) {
             double L = fabs(h[i].gl) > fabs(h[i].gr) ? fabs(h[i].gl) : fabs(h[i].gr);
@@ -425,7 +449,7 @@ static void cell_fx3(const ITCell *c, char *o) {        /* "A0F", or the volume 
     }
 }
 static void cells_update(void) {            /* the notes and effects of the row that just started (for the channel view) */
-    int o, p, r; itp_pos(pl, &o, &p, &r);
+    int o, p, r; eng_pos(&o, &p, &r);
     if (o == cu_o && p == cu_p && r == cu_r) return;
     cu_o = o; cu_p = p; cu_r = r;
     if (p < 0 || p >= song->npat || !song->pat[p]) return;
@@ -617,7 +641,7 @@ static void view_soon(void) {
 
 static void draw_play_stage(int stage) {
     int o, p, r;
-    if (stage == 0) { itp_pos(pl, &fo_, &fp_, &fr_); }
+    if (stage == 0) { eng_pos(&fo_, &fp_, &fr_); }
     o = fo_; p = fp_; r = fr_;
     if (stage == 0) {
         char b[160];
@@ -627,7 +651,7 @@ static void draw_play_stage(int stage) {
         gfx_text(24, 16, 1.5, 0xEBF0FF, 255, b);
         int el = (int)(now() - gplay_t0); snprintf(b, sizeof b, "%d:%02d", el / 60, el % 60);
         gfx_text(616 - gfx_text_w(1.5, b), 16, 1.5, 0x8594BD, 255, b);
-        snprintf(b, sizeof b, "Order %d/%d   Pattern %d   Row %d   Tempo %d", o, song->nord, p, r, itp_hw_tempo(pl));
+        snprintf(b, sizeof b, "Order %d/%d   Pattern %d   Row %d   Tempo %d", o, song->nord, p, r, eng_tempo());
         gfx_text(24, 46, 1.0, 0x8594BD, 255, b);
         snprintf(b, sizeof b, "Voices %d/%d   Gain %.2f", used_now, nvoice, gain);
         gfx_text(616 - gfx_text_w(1.0, b), 46, 1.0, PAL_VC[0], 230, b);
@@ -763,12 +787,12 @@ static void t_keys(int top) {
     for (unsigned i = 0; i < sizeof K / sizeof *K; i++) { text(2, top + (int)i, ATTR(C_WHITE, C_BLACK), K[i][0], -1); text(18, top + (int)i, ATTR(C_GREY, C_BLACK), K[i][1], -1); }
 }
 static void draw_play(const char *name, double elapsed) {
-    int o, p, r; itp_pos(pl, &o, &p, &r); double tn = now();
+    int o, p, r; eng_pos(&o, &p, &r); double tn = now();
     cls(ATTR(C_GREY, C_BLACK));
     fillrow(0, ATTR(C_WHITE, C_BLUE)); textf(1, 0, ATTR(C_WHITE, C_BLUE), "ngDream  %s", song->title[0] ? song->title : name);
     textf(SW - 24, 0, ATTR(C_LCYAN, C_BLUE), "SAM9407  %d/%d voices", used_now, nvoice);
     textf(1, 1, ATTR(C_GREY, C_BLACK), "%s", name);
-    textf(1, 2, ATTR(C_WHITE, C_BLACK), "Order %3d/%d   Pattern %3d   Row %3d   Tempo %3d   Time %d:%02d   Gain %.2f", o, song->nord, p, r, itp_hw_tempo(pl), (int)elapsed / 60, (int)elapsed % 60, gain);
+    textf(1, 2, ATTR(C_WHITE, C_BLACK), "Order %3d/%d   Pattern %3d   Row %3d   Tempo %3d   Time %d:%02d   Gain %.2f", o, song->nord, p, r, eng_tempo(), (int)elapsed / 60, (int)elapsed % 60, gain);
     { int bw = SW - 2, fill = song->nord > 0 ? (int)((double)bw * (o + 1) / song->nord + 0.5) : 0;
       for (int k = 0; k < bw; k++) put(1 + k, 3, k < fill ? 0xDC : 0xFA, ATTR(k < fill ? C_LCYAN : C_DGREY, C_BLACK)); }
     int top = 5, bot = SH - 2;
@@ -796,13 +820,31 @@ static void stop_all(void) {
     for (int i = 0; i < NSLOT; i++) { slot[i].hw[0] = slot[i].hw[1] = -1; slot[i].smp = NULL; }
 }
 
+static void song_free(void) {
+    if (xs) { xplay_free(xp); xp = NULL; xadapt_free(song); xsong_free(xs); free(xs); xs = NULL; }
+    else { if (pl) itp_free(pl); it_free(song); }
+    pl = NULL; song = NULL;
+}
+static int ismod(const char *path) { size_t l = strlen(path); return l > 4 && (!strcasecmp(path + l - 4, ".mod") || !strcasecmp(path + l - 4, ".nst")); }
 static int play_song(const char *path, const char *name) {      /* 0 = ok, 1 = card error */
     FILE *f = fopen(path, "rb"); if (!f) { message("cannot open the file"); return 0; }
     fseek(f, 0, SEEK_END); long n = ftell(f); fseek(f, 0, SEEK_SET);
     uint8_t *buf = malloc(n); if (!buf || fread(buf, 1, n, f) != (size_t)n) { fclose(f); free(buf); message("read error"); return 0; } fclose(f);
     status("loading ...");
-    int err = 0; song = it_load(buf, n, &err); free(buf);
-    if (!song) { message("not an Impulse Tracker module (or out of memory)"); return 0; }
+    int err = 0; song = NULL; xs = NULL; xp = NULL;
+    if (n > 4 && !memcmp(buf, "IMPM", 4)) song = it_load(buf, n, &err);
+    else {                                                       /* MOD, S3M and XM: the engines of the ngPlayer with the hardware interface, seen through the adapter */
+        xs = calloc(1, sizeof *xs); int r = -1;
+        if (xs) {
+            if (n > 0x30 && !memcmp(buf + 0x2C, "SCRM", 4)) r = xs3m_load(xs, buf, (size_t)n);
+            else if (n > 80 && !memcmp(buf, "Extended Module: ", 17)) r = xxm_load(xs, buf, (size_t)n);
+            else if (ismod(path)) r = xmod_load(xs, buf, (size_t)n);
+        }
+        if (!r) { ngp_it_tables_init(); xp = xplay_new(xs, RATE); song = xadapt_build(xs); }
+        if (!song) { if (xp) xplay_free(xp); xp = NULL; if (xs) { if (!r) xsong_free(xs); free(xs); } xs = NULL; }
+    }
+    free(buf);
+    if (!song) { message("not a module this player knows (IT, S3M, XM, MOD) - or out of memory"); return 0; }
     free(was_stereo); was_stereo = calloc(song->nsmp + 1, 1);
     for (int i = 1; i <= song->nsmp; i++) {        /* stereo samples are mixed down to mono: one card voice instead of two */
         ITSmp *m = &song->smp[i];
@@ -816,12 +858,12 @@ static int play_song(const char *path, const char *name) {      /* 0 = ok, 1 = c
     }
     status("uploading the samples to the card ...");
     uint32_t words;
-    if (upload(&words)) { message("upload to the card failed (card memory full?)"); it_free(song); song = NULL; return 1; }
+    if (upload(&words)) { message("upload to the card failed (card memory full?)"); song_free(); return 1; }
     card_words = words; st_stereo = st_cross = 0; st_maxlen = 0; for (int i = 1; i <= song->nsmp; i++) { const ITSmp *m = &song->smp[i]; if (!m->len) continue; if (m->data2) st_stereo++; if (iscross(m)) st_cross++; if (m->len > st_maxlen) { st_maxlen = m->len; st_maxn = i; } }
     memset(slot, 0, sizeof slot); stop_all();
     wanted_peak = stolen_total = stolen_all = stolen_loud = used_now = fail = 0;
     memset(lvl, 0, sizeof lvl); for (int i = 0; i < 64; i++) lvl[i] = -99; memset(panlive, 0, sizeof panlive); memset(glv, 0, sizeof glv); memset(gpk, 0, sizeof gpk); memset(gpkhold, 0, sizeof gpkhold); memset(chpk_acc, 0, sizeof chpk_acc);
-    pl = itp_new(song, RATE);
+    pl = xs ? NULL : itp_new(song, RATE);
     gmode = 0; gst = -1; gframes = glate = 0; gdraw_total = glate_max = 0;
     if (gfx_mode != 2) {
         if (!gfx_open(gfx_ovl)) { gmode = 1; ews_init(); gamma_load(); gfx_gamma(ggamma); { double cu, tu, s1, d1, s0, d0; gfx_bench(&cu, &tu); gfx_swaptest(&s1, &d1, 1); gfx_swaptest(&s0, &d0, 0); FILE *lf = fopen("ITLOG.TXT", "a"); if (lf) { fprintf(lf, "---- bench: empty call %.1f us, small rectangle (2 triangles) %.1f us; empty frame with swap interval 1: %.1f ms (done after %.1f ms), interval 0: %.1f ms (done after %.1f ms)\n", cu, tu * 2, s1, d1, s0, d0); fclose(lf); } } }
@@ -832,12 +874,12 @@ static int play_song(const char *path, const char *name) {      /* 0 = ok, 1 = c
     gname = name; gplay_t0 = now(); gview = 0; pv_ch0 = 0; cu_o = cu_p = cu_r = -1; memset(ch_note, 0, sizeof ch_note); memset(ch_fx, 0, sizeof ch_fx); free(smp_t); smp_t = calloc(song->nsmp + 2, sizeof *smp_t);
     double t = now(), t0 = t, lastshow = 0; long ticks = 0; int ended = 0;
     while (1) {
-        if (kbhit()) { int k = getkey(); if (k == K_Escape) break; if (!gmode && (k == 'm' || k == 'M')) textmode_next(); if (k == K_Right) itp_hw_seek(pl, 1); if (k == K_Left) itp_hw_seek(pl, -1); if (k >= K_F1 && k <= K_F8 && (gmode || k <= K_F1 + 3)) { gview = k - K_F1; gst = -1; } if (k == K_PageDown) pv_ch0 += gmode ? PV_N : tv_n; if (k == K_PageUp) pv_ch0 -= gmode ? PV_N : tv_n; if (gmode && k == 'g') gamma_set(ggamma - 0.1); if (gmode && k == 'G') gamma_set(ggamma + 0.1); if (k == '+' || k == '=') gain *= 1.12; if (k == '-') gain /= 1.12; if (gain > 3) gain = 3; if (gain < 0.05) gain = 0.05; }
+        if (kbhit()) { int k = getkey(); if (k == K_Escape) break; if (!gmode && (k == 'm' || k == 'M')) textmode_next(); if (k == K_Right) eng_seek(1); if (k == K_Left) eng_seek(-1); if (k >= K_F1 && k <= K_F8 && (gmode || k <= K_F1 + 3)) { gview = k - K_F1; gst = -1; } if (k == K_PageDown) pv_ch0 += gmode ? PV_N : tv_n; if (k == K_PageUp) pv_ch0 -= gmode ? PV_N : tv_n; if (gmode && k == 'g') gamma_set(ggamma - 0.1); if (gmode && k == 'G') gamma_set(ggamma + 0.1); if (k == '+' || k == '=') gain *= 1.12; if (k == '-') gain /= 1.12; if (gain > 3) gain = 3; if (gain < 0.05) gain = 0.05; }
         double tk0 = now();
-        if (!itp_hw_tick(pl)) { ended = 1; break; }
+        if (!eng_tick()) { ended = 1; break; }
         if (tick_voices()) break;
-        int tempo = itp_hw_tempo(pl); int tl = RATE * 5 / (tempo * 2);
-        itp_hw_advance(pl, tl);
+        int tempo = eng_tempo(); int tl = RATE * 5 / (tempo * 2);
+        eng_advance(tl);
         record_exp();
         ticks++; cells_update();
 #ifdef MAXTICKS
@@ -857,7 +899,7 @@ static int play_song(const char *path, const char *name) {      /* 0 = ok, 1 = c
         if (sf) { fprintf(sf, "%s: %ld ticks, %.1f s, frames %ld (%.1f per s), mean frame time %.0f ms, late ticks %ld (max %.0f ms), gamma %.2f\n", name, ticks, now() - t0, gframes, gframes / (now() - t0), gframes ? 1000.0 * gdraw_total / gframes : 0.0, glate, glate_max * 1000, ggamma); fclose(sf); }
         gfx_close(); gmode = 0; textmode3(1);
     }
-    itp_free(pl); pl = NULL; it_free(song); song = NULL; free(mem); mem = NULL;
+    song_free(); free(mem); mem = NULL;
     if (fail) { message("card command timeout - run the init tool again"); return 1; }
     (void)ended;
     return 0;
@@ -873,7 +915,7 @@ static int cmpent(const void *a, const void *b) {
     if (x->isdir != y->isdir) return y->isdir - x->isdir;
     return strcasecmp(x->name, y->name);
 }
-static int isit(const char *n) { size_t l = strlen(n); return l > 3 && !strcasecmp(n + l - 3, ".it"); }
+static int isit(const char *n) { size_t l = strlen(n); return l > 3 && (!strcasecmp(n + l - 3, ".it") || !strcasecmp(n + l - 4, ".s3m") || !strcasecmp(n + l - 3, ".xm") || !strcasecmp(n + l - 4, ".mod")); }
 
 static int it_channels(const char *path) {         /* the channels an IT file really uses: the highest channel with any note data in the patterns */
     FILE *f = fopen(path, "rb"); if (!f) return 0;
@@ -943,7 +985,7 @@ static int browse(char *out, int outsz) {                   /* 1 = file chosen, 
             text(2, 4 + i, a, e->name, 27);
             if (e->isdir) text(30, 4 + i, a, "<DIR>", -1); else { textf(30, 4 + i, a, "%9ld", e->size); if (e->nch) textf(41, 4 + i, a, "%2d ch", e->nch); }
         }
-        if (!nents) text(2, 4, ATTR(C_DGREY, C_BLACK), "(no .IT files here)", -1);
+        if (!nents) text(2, 4, ATTR(C_DGREY, C_BLACK), "(no .IT .S3M .XM .MOD files here)", -1);
         fillrow(SH - 1, ATTR(C_BLACK, C_GREY)); text(1, SH - 1, ATTR(C_BLACK, C_GREY), "Up/Down/PgUp/PgDn  Enter play/open  Backspace up  Tab drive  ESC quit", -1);
         show();
         int k = getkey();

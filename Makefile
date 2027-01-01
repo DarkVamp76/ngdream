@@ -4,7 +4,7 @@
 # DJGPP: https://github.com/andrewwutw/build-djgpp (set DJGPP_CC if it is not in PATH)
 DJGPP_CC ?= i586-pc-msdosdjgpp-gcc
 CFLAGS   ?= -O2 -march=k6 -w -Icore
-CORE      = core/it_load.c core/it_unpack.c core/it_replay.c core/period.c
+CORE      = core/it_load.c core/it_unpack.c core/it_replay.c core/period.c core/replay.c core/xm_replay.c core/mod_load.c core/s3m_load.c core/xm_load.c core/opl/opl3.c src/xadapt.c
 SAM       = src/sam9407.c
 
 all: build/PORTSCAN.EXE build/GFXDEMO.EXE build/NGDREAM.EXE build/SAMCAL.EXE build/SAMRAW.EXE build/GLIDETST.EXE build/GLIDEINI.EXE
