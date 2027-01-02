@@ -23,7 +23,7 @@ int sam_rd(uint32_t a, uint16_t *d, int n){ ensure(); memcpy(d, mem + a, (size_t
 int sam_voice_open(int vn){ int c = (vn & 0x80) != 0; vn &= 0x7F; v[vn].open = 1; v[vn].cross = c; return 0; }
 int sam_voice_close(int vn){ vn &= 0x7F; memset(&v[vn], 0, sizeof v[vn]); return 0; }
 int sam_voice_stop(int vn){ ncmd++; cost(2 * byteus()); v[vn].started = 0; return 0; }
-int sam_voice_mem(int vn, int f, uint32_t s, uint32_t l, uint32_t e){ ncmd++; cost(14 * byteus()); if (v[vn].started) { if ((s >> 18) != (v[vn].st >> 18)) nbank++; } v[vn].st = s; v[vn].ls = l; v[vn].le = e; if (v[vn].started) { if ((s >> 18) != (v[vn].st >> 18) || (l >> 18) != (s >> 18) || (e - 1 >> 18) != (s >> 18)) nbank++; v[vn].pos = s; nlive++; } return 0; }
+int sam_voice_mem(int vn, int f, uint32_t s, uint32_t l, uint32_t e){ if (getenv("SIMTRACE")) fprintf(stderr, "T %.3f v%d MEM start %u loop %u end %u%s\n", (double)nout / 2 / 44100, vn, s - 0x100000, l - 0x100000, e - 0x100000, v[vn].started ? " (running)" : ""); ncmd++; cost(14 * byteus()); if (v[vn].started) { if ((s >> 18) != (v[vn].st >> 18)) nbank++; } v[vn].st = s; v[vn].ls = l; v[vn].le = e; if (v[vn].started) { if ((s >> 18) != (v[vn].st >> 18) || (l >> 18) != (s >> 18) || (e - 1 >> 18) != (s >> 18)) nbank++; v[vn].pos = s; nlive++; } return 0; }
 int sam_voice_vol(int vn, int x){ ncmd++; cost(3 * byteus()); v[vn].vol = x; return 0; }
 int sam_voice_main(int vn, int r, int l){ ncmd++; cost(4 * byteus()); v[vn].mr = r; v[vn].ml = l; return 0; }
 int sam_voice_aux(int vn, int r, int l){ ncmd++; return 0; }
